@@ -34,6 +34,11 @@ export class WallViewer2D {
       this.setSelection(this.selectedStoneId);
       onRedraw();
     });
+    this.wireframe = false;
+    document.querySelector("#shape-wireframe").addEventListener("change", event => {
+      this.wireframe = event.target.checked;
+      this.svg.classList.toggle("surface-wireframe", this.wireframe);
+    });
     this.bindPointerNavigation();
     new ResizeObserver(() => {
       if (this.latestState) this.applyViewBox();
@@ -107,6 +112,7 @@ export class WallViewer2D {
     this.latestState = data;
     this.sneckIds = new Set(data.wall_report?.sneck_ids ?? []);
     this.deliberateIds = new Set(data.wall_report?.deliberate_sneck_ids ?? []);
+    this.surfaces = data.surfaces;
     this.contours = new Map((data.contours ?? []).map(stone => [stone.id, stone.vertices]));
     this.visibleCount = visibleStoneCount;
     this.configureView(wall);
@@ -243,7 +249,15 @@ export class WallViewer2D {
         "data-x": left - offset, "data-y": wall.height - top,
         "data-piece-width": right - left, "data-piece-height": top - bottom, class: "stone-id" });
       label.textContent = stone.id;
-      group.append(polygon, label);
+      group.append(polygon);
+      const cells = this.surfaces?.[stone.id];
+      if (cells?.length) {
+        const lines = cells.map(face => "M" + face.map(([x, y]) =>
+          `${x-offset},${wall.height-y}`).join("L") + "Z").join("");
+        group.append(this.svgElement("path", { class: "surface-grid", d: lines, fill: "none", stroke: "currentColor",
+          "stroke-width": "0.025", "pointer-events": "none" }));
+      }
+      group.append(label);
     }
     this.svg.append(group);
   }

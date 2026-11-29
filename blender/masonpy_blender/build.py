@@ -2,6 +2,9 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
+import json
+from masonpy.records import WallRecord
 import math
 import struct
 
@@ -29,6 +32,69 @@ class IndexedMesh:
     roles: list = field(default_factory=list)
     snecks: list = field(default_factory=list)
     groups: dict = field(default_factory=dict)
+    offsets: list = field(default_factory=list)
+    point_ids: list = field(default_factory=list)
+    parts: list = field(default_factory=list)
+    source_uvs: list = field(default_factory=list)
+    texture_period: float = 0
+
+    def live_stone(self, first_vertex, first_face, stone_id, vectors):
+        """Prepare a closed shell with coincident front/back positions for live depth."""
+        end = len(self.vertices)
+        count = end - first_vertex
+        self.offsets.extend(vectors)
+        self.offsets.extend([(0, 0, 0)] * count)
+        self.point_ids.extend([stone_id] * (2 * count))
+        # Parts: front 0, back 1, solid backing 2, tube backing 3.
+        self.parts.extend([0] * count + [1] * count)
+        self.vertices.extend(self.vertices[first_vertex:end])
+        self.source_uvs.extend(self.source_uvs[first_vertex:end])
+        fronts = self.faces[first_face:]
+        edges = {(a, b) for face in fronts for a, b in zip(face, face[1:] + face[:1])}
+        back_faces = [tuple(v + count for v in reversed(face)) for face in fronts]
+        sides = []
+        for a, b in sorted(edges):
+            if (b, a) in edges:
+                continue
+            sides.append((b, a, a + count, b + count))
+        self.faces.extend(back_faces + sides)
+        self.roles.extend([FACE_ROLES["back"]] * len(back_faces))
+        self.roles.extend([FACE_ROLES["side"]] * len(sides))
+        self.stone_ids.extend([stone_id] * (len(back_faces) + len(sides)))
+        self.snecks.extend([self.snecks[first_face]] * (len(back_faces) + len(sides)))
+        self.groups.setdefault("Back", set()).update(range(end, end + count))
+        self.groups.setdefault("Sides", set()).update(v for face in sides for v in face)
+        for name in ("Masonry", f"Stone {stone_id:05d}"):
+            self.groups[name].update(range(end, end + count))
+        self.groups.setdefault("Extruded Stones", set()).update(range(first_vertex, end + count))
+
+    def live_backing(self, geometry, scale):
+        """Provide backing connectivity and the inner rim's unit thickness vectors."""
+        radius = geometry.inradius
+        for kind, part in (("solid", 2), ("tube", 3)):
+            first = len(self.vertices)
+            surface = geometry.primitive_mesh(kind, radius / 2)
+            self.append(surface.to_dict(include_roles=True, include_polygons=True), -1, scale, closed=True)
+            self.source_uvs.extend([(0, 0)] * (len(self.vertices) - first))
+            # Outer and inner rims lie at relative section scales 1 and 1/2.
+            inner = set()
+            if kind == "tube":
+                inner = {
+                    blender_point((x / 2, height, z / 2), scale)
+                    for x, z in geometry.section
+                    for height in (0, geometry.wall.height)
+                }
+            for index in range(first, len(self.vertices)):
+                x, y, z = self.vertices[index]
+                if (x, y, z) in inner:
+                    # Start both rims on the outer profile. Nodes move the inner rim.
+                    self.vertices[index] = (2 * x, 2 * y, z)
+                    self.offsets.append((-2 * x / radius, -2 * y / radius, 0))
+                else:
+                    self.offsets.append((0, 0, 0))
+                self.parts.append(part)
+                self.point_ids.append(-1)
+
 
     def append(self, surface, stone_id, scale, *, closed, sneck=False):
         """Weld only this island at float32 host precision; validate its edge incidence."""
@@ -43,10 +109,7 @@ class IndexedMesh:
                 raise ValueError(f"Stone {stone_id}: non-finite vertex")
             key = tuple(round(v / tolerance) for v in point)
             if key not in canonical:
-                x, y, z = point
-                canonical[key] = struct.unpack(
-                    "<3f", struct.pack("<3f", x * scale, -z * scale, y * scale)
-                )
+                canonical[key] = blender_point(point, scale)
             converted = canonical[key]
             if converted not in seen:
                 seen[converted] = len(self.vertices)
@@ -55,21 +118,19 @@ class IndexedMesh:
         edges = Counter()
         first = len(self.faces)
         for triangle, role in zip(
-            surface["triangles"], surface["face_roles"], strict=True
+            surface.get("faces", surface["triangles"]),
+            surface.get("polygon_roles", surface["face_roles"]), strict=True
         ):
             face = tuple(indices[i] for i in triangle)
             if len(set(face)) < 3:
                 continue
-            a, b, c = (self.vertices[i] for i in face)
-            u, v = [b[i] - a[i] for i in range(3)], [c[i] - a[i] for i in range(3)]
-            normal = (
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            )
+            # Polygon boundary samples may be collinear; use the whole face area.
+            points = [self.vertices[i] for i in face]
+            normal = [sum((a[(j+1)%3]-b[(j+1)%3]) * (a[(j+2)%3]+b[(j+2)%3])
+                          for a, b in zip(points, points[1:]+points[:1])) for j in range(3)]
             if sum(n * n for n in normal) == 0:
                 raise ValueError(
-                    f"Stone {stone_id}: triangle collapses at Blender precision"
+                    f"Stone {stone_id}: face collapses at Blender precision"
                 )
             for p, q in zip(face, face[1:] + face[:1]):
                 edges[p, q] += 1
@@ -94,34 +155,93 @@ class IndexedMesh:
         )
 
 
-def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1):
+def blender_point(point, scale):
+    x, y, z = point
+    return struct.unpack("<3f", struct.pack("<3f", x * scale, -z * scale, y * scale))
+
+
+class TextureProjection(WallGeometry):
+    """Retain source layout coordinates before projection, extrusion and float32 conversion."""
+
+    def __init__(self, *args, unit_scale, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unit_scale = unit_scale
+        self.vectors = {}
+        self.coordinates = {}
+
+    def point(self, x, y, offset=0):
+        point = super().point(x, y, offset)
+        self.coordinates[blender_point(point, self.unit_scale)] = (x, y)
+        if not offset:
+            outer = super().point(x, y, 1)
+            vector = tuple(b - a for a, b in zip(point, outer))
+            self.vectors[blender_point(point, self.unit_scale)] = blender_point(
+                vector, self.unit_scale
+            )
+        return point
+
+
+def layout_key(recipe):
+    return json.dumps({k: recipe[k] for k in ("generator", "width", "height", "parameters")}, sort_keys=True)
+
+
+@lru_cache(maxsize=4)
+def generate_layout(key):
+    """Retain plain snapshots across Add/F9 redo; never cache Blender datablocks."""
+    recipe = json.loads(key)
+    wall = Wall(recipe["width"], recipe["height"])
+    generator, _ = get_generator_definition(recipe["generator"]).create(recipe["parameters"])
+    generator.generate(wall)
+    return json.dumps(wall.to_dict(), sort_keys=True)
+
+
+@lru_cache(maxsize=1)
+def styled_layout(key, layout_json, shape_json):
+    """Reuse the applied 2D surface for projection/output-only changes."""
+    recipe = json.loads(key)
+    wall = WallRecord.from_dict(dict(wall=json.loads(layout_json), generator=dict(
+        id=recipe["generator"], parameters=recipe["parameters"]))).hydrate()["wall"]
+    return wall, shape_wall(wall, **json.loads(shape_json))
+
+
+def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1, saved_layout=None, force_layout=False):
     """Build a complete recipe off-scene; construction failures leave scene state untouched."""
     recipe = configuration(recipe)
-    if output not in {"SURFACE", "SOLID"}:
+    if output not in {"SURFACE", "SOLID", "LIVE"}:
         raise ValueError("Unknown masonry output")
     if not math.isfinite(unit_scale) or unit_scale <= 0:
         raise ValueError("Grid unit scale must be finite and positive")
-    wall = Wall(recipe["width"], recipe["height"])
-    generator, _ = get_generator_definition(recipe["generator"]).create(
-        recipe["parameters"]
-    )
-    generator.generate(wall)
-    source = shape_wall(wall, **recipe["shape"]) if use_shape else wall
+    key = layout_key(recipe)
+    if force_layout:
+        generate_layout.cache_clear()
+    if saved_layout and saved_layout.get("version") != 1:
+        raise ValueError("Unsupported saved layout version")
+    if saved_layout and saved_layout.get("key") == key and not force_layout:
+        layout = saved_layout["wall"]
+    else:
+        layout = json.loads(generate_layout(key))
+    shape_settings = recipe["shape"] if use_shape else dict(surface_spacing=recipe["shape"]["surface_spacing"])
+    wall, source = styled_layout(key, json.dumps(layout, sort_keys=True), json.dumps(shape_settings, sort_keys=True))
     settings = dict(recipe["build"])
     primitive = settings.pop("primitive")
     thickness = settings.pop("tube_thickness")
-    if output == "SURFACE":
+    live = output == "LIVE"
+    if output != "SOLID":
         settings.update(depth=0, depth_variation=0, bevel=0)
         primitive = "none"
-    geometry = WallGeometry(source, **settings).to_dict(
+    projection = TextureProjection(source, unit_scale=unit_scale, **settings)
+    geometry = projection.to_dict(
         primitive=primitive,
         tube_thickness=thickness,
         include_roles=True,
+        include_polygons=True,
     )
     stones, core = IndexedMesh(), IndexedMesh()
+    stones.texture_period = wall.width if projection.mode == "projected" else 0
     sources = {s.id: s for s in wall.stones}
     for surface in geometry["stones"]:
         stone_id = surface["id"]
+        first_vertex, first_face = len(stones.vertices), len(stones.faces)
         stones.append(
             surface,
             stone_id,
@@ -129,14 +249,30 @@ def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1):
             closed=settings["depth"] > 0,
             sneck=sources[stone_id].traits.get("is_sneck", False),
         )
+        stone = sources[stone_id]
+        center = stone.x + stone.width / 2
+        for vertex in stones.vertices[first_vertex:]:
+            x, y = projection.coordinates[vertex]
+            # Keep a wrap-crossing stone in one unwrapped texture island.
+            if projection.mode == "projected":
+                x += round((center - x) / wall.width) * wall.width
+            stones.source_uvs.append((x, y))
+        if live and len(stones.faces) > first_face:
+            vectors = [projection.vectors[v] for v in stones.vertices[first_vertex:]]
+            stones.live_stone(first_vertex, first_face, stone_id, vectors)
+    if live and projection.mode == "projected" and recipe["build"]["primitive"] != "none":
+        stones.live_backing(projection, unit_scale)
     core.append(geometry["primitive"], -1, unit_scale, closed=True)
     return (
         recipe,
         stones,
         core,
         {
+            "layout": dict(version=1, key=key, wall=layout),
             "stone_count": len(wall.stones),
             "shape": source.statistics.to_dict() if use_shape else None,
             "geometry": geometry.get("statistics"),
+            **({"core_inradius": projection.inradius if projection.mode == "projected" else 0}
+               if live else {}),
         },
     )

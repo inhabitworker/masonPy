@@ -105,11 +105,12 @@
             Corner softening
             <span class="range-control"><input id="corner-softening" type="range" min="0" max="1" step="0.01" value="0"><output id="softening-value">0</output></span>
           </label>
+            <label title="Surface samples per grid unit. Higher resolution adds density before distortion and projection; 0 uses legacy meshing.">Resolution<input id="surface-resolution" type="number" min="0" step="0.25" value="1" required></label>
           <div id="shape-advanced" hidden>
             <label>Seed<input id="shape-seed" type="number" min="0" max="2147483647" step="1" value="1" required></label>
             <label title="Length in grid units over which nearby corners move similarly. Larger values produce broader variation.">Variation scale<input id="variation-scale" type="number" min="0.25" step="any" value="6" required></label>
           </div>
-          <p class="parameter-help">Distortion → mortar inset → optional corner softening. Small stones are softened proportionally.</p>
+          <p class="parameter-help">Surface grid → distortion → mortar inset → optional corner softening. Small stones are softened proportionally.</p>
         </form>
           <form id="three-controls" aria-label="3D parameters" hidden>
             <label>
@@ -138,7 +139,7 @@
               </output></span>
             </label>
             <label>
-              Faces per corner
+              Legacy faces per corner
               <input
                 id="projection-resolution"
                 type="number"
@@ -256,6 +257,7 @@
 
           <!-- 2D navigation and optional read-only diagnostic overlays. -->
           <div id="wall-controls" aria-label="Wall view controls">
+            <label id="shape-wireframe-control" hidden><input type="checkbox" id="shape-wireframe"> Wireframe</label>
             <button type="button" id="zoom-out" title="Zoom out" aria-label="Zoom out">
               −
             </button>
@@ -306,7 +308,7 @@
           </div>
 
           <!-- Presentation-only controls; Python validates these limits again. -->
-          <div id="three-navigation" hidden><button type="button" id="three-fit">Fit</button></div>
+          <div id="three-navigation" hidden><button type="button" id="three-fit">Fit</button><label><input type="checkbox" id="three-wireframe"> Wireframe</label></div>
         </div>
 
         <!-- Shared logical selection drives both event expansion and local analytics. -->

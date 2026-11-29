@@ -2,6 +2,7 @@
 export class ProjectionPanel {
   constructor(colour, onSelect) {
     Object.assign(this, { colour, onSelect });
+    this.wireframe = false;
     this.viewer = null;
     this.loading = null;
     this.active = false;
@@ -10,6 +11,10 @@ export class ProjectionPanel {
     this.displayedRevision = null;
     this.selectedId = null;
     this.message = document.querySelector("#three-status");
+    document.querySelector("#three-wireframe").addEventListener("change", event => {
+      this.wireframe = event.target.checked;
+      this.viewer?.setWireframe(this.wireframe);
+    });
     document.querySelector("#three-fit").addEventListener("click", () => this.viewer?.fit());
   }
 
@@ -64,6 +69,7 @@ export class ProjectionPanel {
             id => this.onSelect(id, { toggle: true }));
         });
         await this.loading;
+        this.viewer.setWireframe(this.wireframe);
       }
       if (!this.active) return;
       this.viewer.resize();

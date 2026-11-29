@@ -21,6 +21,7 @@ def shape_wall(
     variation_scale: float = 6.0,
     corner_softening: float = 0.0,
     topology: BoundaryTopology | None = None,
+    surface_spacing: float = 0.0,
 ) -> ShapedWall:
     """Derive fractional contours from a logical source, committing nothing upstream.
 
@@ -29,13 +30,41 @@ def shape_wall(
     Consumed/split stones or overlaps reject the whole proposed result.
     """
     settings = ShapeSettings(
-        joint_width, distortion, seed, variation_scale, corner_softening
+        joint_width,
+        distortion,
+        seed,
+        variation_scale,
+        corner_softening,
+        surface_spacing,
     )
     source = WallDescription.from_wall(wall) if isinstance(wall, Wall) else wall
     if not source.stones:
         raise ValueError(
             "Generate or place at least one wall stone before applying Shape"
         )
+
+    def finish(result, boundary_topology=None, boundaries=None):
+        """Attach sampled surfaces after trimming the warped reference cells."""
+        if not surface_spacing:
+            return result
+        from .surface import sample_surfaces
+
+        if boundary_topology is None:
+            boundary_topology = topology or build_topology(source)
+            if boundary_topology.signature != description_signature(source):
+                raise ValueError("Cached Shape topology does not match the source wall")
+            boundaries, _ = distort_boundaries(boundary_topology, settings)
+        return ShapedWall(
+            result.source,
+            stones=result.stones,
+            settings=result.settings,
+            statistics=result.statistics,
+            unsoftened_stones=result.unsoftened_stones,
+            surfaces=sample_surfaces(
+                source, result.stones, surface_spacing, boundary_topology, boundaries
+            ),
+        )
+
     if settings.distortion == 0:
         stones = []
         inset = settings.joint_width / 2
@@ -50,7 +79,9 @@ def shape_wall(
             stones.append(
                 ShapedStone(stone.id, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
             )
-        return soften_wall(ShapedWall(source, stones=tuple(stones), settings=settings))
+        return finish(
+            soften_wall(ShapedWall(source, stones=tuple(stones), settings=settings))
+        )
     if topology is None:
         topology = build_topology(source)
     elif topology.signature != description_signature(source):
@@ -64,6 +95,10 @@ def shape_wall(
             validate_arrangement(stones, source.width, source.wrap_x)
     except lib.ClipperException as error:
         raise ValueError(f"Polygon processing failed: {error}") from error
-    return soften_wall(
-        ShapedWall(source, stones=stones, settings=settings, statistics=statistics)
+    return finish(
+        soften_wall(
+            ShapedWall(source, stones=stones, settings=settings, statistics=statistics)
+        ),
+        topology,
+        boundaries,
     )

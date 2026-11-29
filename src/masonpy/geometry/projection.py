@@ -76,6 +76,7 @@ class WallGeometry:
         ):
             raise ValueError("resolution must be an integer from 1 to 64")
         self.wall, self.mode = wall, mode
+        self.sampled = bool(self.shape and self.shape.surfaces is not None)
         self._source_widths = {s.id: s.width for s in wall.stones} if self.shape else {}
         self.roundness, self.resolution, self.depth = roundness, resolution, depth
         if self.bevel and self.depth:
@@ -111,6 +112,21 @@ class WallGeometry:
                 + math.dist(point, self.section[(i + 1) % len(self.section)])
             )
         self.distances[-1] = float(wall.width)
+        if self.sampled and self.mode == "projected":
+            from masonpy.processing.surface import knots
+
+            scores = knots(
+                0,
+                wall.width,
+                self.shape.settings.surface_spacing,
+                [wall.width * i / 8 for i in range(1, 8)],
+            )
+            self.distances = scores
+            self.section = [
+                (self._sampled_point(x, 0)[0], self._sampled_point(x, 0)[2])
+                for x in scores[:-1]
+            ]
+            self._offsets = {0: self.section}
         self._offsets = {0: self.section}
 
     def _offset_section(self, offset: float) -> list[tuple[float, float]]:
@@ -152,6 +168,8 @@ class WallGeometry:
         """Map a logical coordinate; offset is a mitered visual face offset."""
         if self.mode == "flat":
             return (x - self.wall.width / 2, y, offset)
+        if self.sampled:
+            return self._sampled_point(x, y, offset)
         s = x % self.wall.width
         i = min(bisect_right(self.distances, s) - 1, len(self.section) - 1)
         t = (s - self.distances[i]) / (self.distances[i + 1] - self.distances[i])
@@ -174,6 +192,89 @@ class WallGeometry:
         points = self.section if offset == 0 else self._offset_section(offset)
         a, b = points[i], points[(i + 1) % len(points)]
         return (a[0] + (b[0] - a[0]) * t, y, a[1] + (b[1] - a[1]) * t)
+
+    def _sampled_point(self, x, y, offset=0):
+        """Evaluate the rounded-square profile analytically, independent of tessellation."""
+        r = self.roundness
+        quarter = 2 * (1 - r) + math.pi * r / 2
+        scale = self.wall.width / (4 * quarter)
+        distance = ((x % self.wall.width) / scale + (1 - r)) % (4 * quarter)
+        q = min(int(distance / quarter), 3)
+        t = distance - q * quarter
+        straight = 1 - r
+        if t <= straight:
+            a, b, nx, nz = t, 1, 0, 1
+        elif r and t < straight + math.pi * r / 2:
+            angle = (t - straight) / r
+            nx, nz = math.sin(angle), math.cos(angle)
+            a, b = straight + r * nx, straight + r * nz
+        else:
+            a, b, nx, nz = 1, straight - (t - straight - math.pi * r / 2), 1, 0
+        if r == 0 and math.isclose(t, straight, abs_tol=1e-12):
+            nx, nz = (
+                1,
+                1,
+            )  # Miter the sharp square corner for a continuous thickness shell.
+        angle = -q * math.pi / 2
+        a, b = a * scale + offset * nx, b * scale + offset * nz
+        return (
+            a * math.cos(angle) - b * math.sin(angle),
+            y,
+            a * math.sin(angle) + b * math.cos(angle),
+        )
+
+    def _sampled_mesh(self, stone, depth):
+        """Project the existing 2D cells without inserting projection strips."""
+        mesh = SurfaceMesh()
+        faces = self.shape.surfaces[stone.id]
+        edges = Counter(
+            (a, b) for face in faces for a, b in zip(face, face[1:] + face[:1])
+        )
+        for face in faces:
+            # Triangles are render buffers; retain the source cell for editable hosts.
+            pieces = triangulate(face)
+            start = len(mesh.triangles)
+            indices = {p: len(mesh.vertices) + i for i, p in enumerate(face)}
+            mesh.vertices.extend(self.point(x, y, depth) for x, y in face)
+            mesh.triangles.extend(tuple(indices[p] for p in tri) for tri in pieces)
+            mesh.face_roles.extend(["front"] * len(pieces))
+            mesh.patches[start] = (
+                tuple(indices[p] for p in face),
+                len(pieces),
+                "front",
+            )
+            if depth:
+                start = len(mesh.triangles)
+                indices = {p: len(mesh.vertices) + i for i, p in enumerate(face)}
+                mesh.vertices.extend(self.point(x, y) for x, y in face)
+                mesh.triangles.extend(
+                    tuple(indices[p] for p in reversed(tri)) for tri in pieces
+                )
+                mesh.face_roles.extend(["back"] * len(pieces))
+                mesh.patches[start] = (
+                    tuple(indices[p] for p in reversed(face)),
+                    len(pieces),
+                    "back",
+                )
+        boundary_keys = {}
+        for a, b in edges:
+            if not edges[b, a]:
+                boundary_keys[a, b] = tuple(
+                    sorted(tuple(round(v, 9) for v in self.point(*p)) for p in (a, b))
+                )
+        mapped_counts = Counter(boundary_keys.values())
+        for (a, b), count in edges.items():
+            if edges[b, a]:
+                continue
+            if count != 1:
+                raise ValueError(f"Stone {stone.id}: overlapping surface cells")
+            if self.mode == "projected" and mapped_counts[boundary_keys[a, b]] == 2:
+                continue
+            fa, fb = self.point(*a, depth), self.point(*b, depth)
+            mesh.edge(fa, fb)
+            if depth:
+                mesh.quad(self.point(*a), self.point(*b), fb, fa)
+        return mesh
 
     def splits(self, start: float, width: float) -> list[float]:
         """Unwrapped distances: endpoints plus every intervening face/period cut."""
@@ -222,6 +323,17 @@ class WallGeometry:
 
     def contour_mesh(self, stone: ShapedStone) -> SurfaceMesh:
         """Preserve a shaped outline while independently treating its exposed extrusion."""
+        if self.sampled and not self.bevel:
+            depth = self.depth_for(stone.id)
+            if self.depth_variation:
+                self._treatments[stone.id] = dict(
+                    depth=depth,
+                    bevel=0,
+                    bevel_reduced=False,
+                    bevel_skipped=False,
+                    depth_fallback=False,
+                )
+            return self._sampled_mesh(stone, depth)
         if not self.depth_variation and not self.bevel:
             return self._contour_mesh(stone, self.depth)
         return self._treated_mesh(stone)
@@ -483,6 +595,7 @@ class WallGeometry:
         primitive: str = "none",
         tube_thickness: float = 0.5,
         include_roles: bool = False,
+        include_polygons: bool = False,
     ) -> dict[str, Any]:
         """Return a JSON-ready representation of the current object or snapshot."""
         if self.mode == "projected":
@@ -498,13 +611,18 @@ class WallGeometry:
             mesh = self.contour_mesh(source) if self.shape else self.stone_mesh(source)
             triangle_count += len(mesh.triangles)
             if (
-                self.depth_variation or self.bevel
+                self.sampled or self.depth_variation or self.bevel
             ) and triangle_count > MAX_BUILD_TRIANGLES:
                 raise ValueError(
                     "3D detail build exceeds one million triangles; reduce mapping resolution or bevel"
                 )
             stones.append(
-                {"id": source.id, **mesh.to_dict(include_roles=include_roles)}
+                {
+                    "id": source.id,
+                    **mesh.to_dict(
+                        include_roles=include_roles, include_polygons=include_polygons
+                    ),
+                }
             )
         result = {
             "mode": self.mode,
@@ -515,7 +633,7 @@ class WallGeometry:
             "section": self.section if self.mode == "projected" else [],
             "stones": stones,
             "primitive": self.primitive_mesh(primitive, tube_thickness).to_dict(
-                include_roles=include_roles
+                include_roles=include_roles, include_polygons=include_polygons
             ),
         }
         if self.depth_variation or self.bevel:

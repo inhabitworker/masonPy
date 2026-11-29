@@ -262,13 +262,19 @@ class WorkbenchSession(GenerationSession):
         corner_softening: float = 0,
         *,
         source_revision: int | None = None,
+        surface_spacing: float = 0.0,
     ) -> None:
         """Apply shared distortion and mortar atomically, reusing source topology by revision."""
         with self._lock:
             self._check_source_revision(source_revision, self.wall_revision, "Wall")
             try:
                 settings = ShapeSettings(
-                    joint_width, distortion, seed, variation_scale, corner_softening
+                    joint_width,
+                    distortion,
+                    seed,
+                    variation_scale,
+                    corner_softening,
+                    surface_spacing,
                 )
                 if self.shape_current and self.shape_result.settings == settings:
                     self.shape_events.append(
@@ -277,15 +283,16 @@ class WorkbenchSession(GenerationSession):
                     return
                 source = WallDescription.from_wall(self.wall)
                 if (
-                    settings.distortion
-                    and self._shape_topology_revision != self.wall_revision
-                ):
+                    settings.distortion or settings.surface_spacing
+                ) and self._shape_topology_revision != self.wall_revision:
                     self._shape_topology = build_topology(source)
                     self._shape_topology_revision = self.wall_revision
                 result = shape_wall(
                     source,
                     **settings.to_dict(),
-                    topology=self._shape_topology if settings.distortion else None,
+                    topology=self._shape_topology
+                    if (settings.distortion or settings.surface_spacing)
+                    else None,
                 )
             except (TypeError, ValueError) as error:
                 self.shape_events.append(f"Apply failed: {error}")
@@ -360,6 +367,7 @@ class WorkbenchSession(GenerationSession):
                 result = geometry.to_dict(
                     primitive=config["primitive"],
                     tube_thickness=config["tube_thickness"],
+                    include_polygons=True,
                 )
             except (TypeError, ValueError) as error:
                 self.build_events.append(f"Build failed: {error}")

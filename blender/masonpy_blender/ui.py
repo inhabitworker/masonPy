@@ -22,6 +22,7 @@ def draw_options(layout, options):
         if not parameter.advanced or options.show_advanced:
             box.prop(options, "gen_" + parameter.id)
     box = layout.box()
+    box.prop(options, "surface_resolution")
     box.prop(options, "use_shape")
     column = box.column()
     column.enabled = options.use_shape
@@ -36,13 +37,28 @@ def draw_options(layout, options):
     column = box.column()
     column.enabled = options.mode == "projected"
     column.prop(options, "roundness")
-    column.prop(options, "resolution")
+    if options.surface_spacing == 0:
+        column.prop(options, "resolution")
+    box = layout.box()
+    box.label(text="Texture mapping")
+    box.prop(options, "texture_mode")
+    box.prop(options, "texture_size")
+    column = box.column()
+    column.enabled = options.texture_mode == "STONE"
+    column.prop(options, "texture_seed")
+    column.prop(options, "texture_rotation")
+    if getattr(options, "is_masonry", False):
+        box.operator("mesh.update_masonry_sampling", text="Apply Texture Mapping")
     box = layout.box()
     box.label(text="Extrusion / backing")
-    box.enabled = options.output == "SOLID"
-    for name in ("depth", "depth_variation", "bevel"):
+    if options.output == "LIVE":
+        box.prop(options, "subdivision_level")
+    box.enabled = options.output != "SURFACE"
+    for name in ("depth", "depth_variation"):
         box.prop(options, name)
-    if options.show_advanced:
+    if options.output == "SOLID":
+        box.prop(options, "bevel")
+    if options.show_advanced or options.output == "LIVE":
         box.prop(options, "detail_seed")
     column = box.column()
     column.enabled = options.mode == "projected"
@@ -76,10 +92,13 @@ class VIEW3D_PT_masonry(bpy.types.Panel):
         draw_options(column, options)
         dirty = snapshot(options) != options.applied_recipe
         column.label(
-            text="Settings changed — rebuild to apply"
+            text="Settings changed — update to apply"
             if dirty
             else "Generated geometry is current",
             icon="INFO",
         )
         column.operator("mesh.regenerate_masonry", icon="FILE_REFRESH")
-        column.label(text="Rebuild replaces mesh edits and weights", icon="INFO")
+        if options.output == "LIVE":
+            column.operator("mesh.add_masonry_relief")
+        column.operator("mesh.regenerate_masonry", text="Regenerate Layout").force_layout = True
+        column.label(text="Updates retain layout; replace mesh edits and weights", icon="INFO")

@@ -40,6 +40,7 @@ class MasonPyRequestHandler(BaseHTTPRequestHandler):
                 "tabs",
                 "viewer2d",
                 "viewer3d",
+                "surface_edges",
                 "projection",
                 "details",
                 "diagnostics",
@@ -159,6 +160,7 @@ class MasonPyRequestHandler(BaseHTTPRequestHandler):
                         seed=data.get("seed", 1),
                         variation_scale=data.get("variation_scale", 6),
                         corner_softening=data.get("corner_softening", 0),
+                        surface_spacing=data.get("surface_spacing", 1),
                         source_revision=data.get("source_revision"),
                     )
                 elif path == "/api/build":

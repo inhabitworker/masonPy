@@ -1,3 +1,6 @@
+/** Reciprocal conversion preserves 0 as the legacy-meshing sentinel. */
+export function inverseResolution(value) { return value === 0 ? 0 : 1 / value; }
+
 import { Tabs } from "./tabs.js";
 
 /** Stage drafts, live controls and applied settings for automatic source refresh. */
@@ -22,7 +25,7 @@ export class StagePanel {
     }
     document.querySelector("#shape-reset").addEventListener("click", () => {
       for (const [id, value] of Object.entries({ "joint-width": .2, "shape-distortion": 0, "corner-softening": 0,
-        "shape-seed": 1, "variation-scale": 6 })) document.querySelector(`#${id}`).value = value;
+        "shape-seed": 1, "variation-scale": 6, "surface-resolution": 1 })) document.querySelector(`#${id}`).value = value;
       this.edit("shape");
     });
     // A summary's checkbox must not also collapse the Parameters panel.
@@ -38,6 +41,7 @@ export class StagePanel {
 
   payload(stage = this.active) {
     return stage === "shape" ? {
+      surface_spacing: inverseResolution(Number(document.querySelector("#surface-resolution").value)),
       joint_width: Number(document.querySelector("#joint-width").value),
       distortion: Number(document.querySelector("#shape-distortion").value),
       seed: Number(document.querySelector("#shape-seed").value),
@@ -96,8 +100,8 @@ export class StagePanel {
       if (shapeSettings) {
         const settings = shapeSettings;
         for (const [key, id] of Object.entries({ joint_width: "joint-width", distortion: "shape-distortion",
-          seed: "shape-seed", variation_scale: "variation-scale", corner_softening: "corner-softening" })) {
-          if (settings[key] !== undefined) document.querySelector(`#${id}`).value = settings[key];
+          surface_spacing: "surface-resolution", seed: "shape-seed", variation_scale: "variation-scale", corner_softening: "corner-softening" })) {
+          if (settings[key] !== undefined) document.querySelector(`#${id}`).value = key === "surface_spacing" ? inverseResolution(settings[key]) : settings[key];
         }
       }
       const buildSettings = state.build.settings ?? state.build.defaults;
@@ -142,6 +146,8 @@ export class StagePanel {
       "three-controls": three, "wall-actions": wall, "shape-actions": shape,
       "build-actions": three, "canvas-wrap": !three, "wall-controls": !three,
       "three-wrap": three, "three-navigation": three })) document.querySelector(`#${id}`).hidden = !visible;
+    document.querySelector("#projection-resolution").disabled = Number(document.querySelector("#surface-resolution").value) > 0;
+    document.querySelector("#shape-wireframe-control").hidden = !shape;
     const advanced = document.querySelector("#show-advanced").checked;
     document.querySelector("#shape-advanced").hidden = !advanced;
     document.querySelector("#advanced-controls").hidden = !advanced;

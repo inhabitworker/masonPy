@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { surfaceEdges } from "./surface_edges.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 // Python owns the geometry; this module owns rendering and navigation only.
@@ -26,6 +27,7 @@ export class WallViewer3D {
     this.scene.add(light);
     this.content = new THREE.Group();
     this.scene.add(this.content);
+    this.wireframe = false;
     this.stones = new Map();
     this.raycaster = new THREE.Raycaster();
     this.bounds = new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
@@ -84,8 +86,12 @@ export class WallViewer3D {
       const lines = new THREE.BufferGeometry();
       lines.setAttribute("position", new THREE.Float32BufferAttribute(stone.outlines.flat(), 3));
       const outline = new THREE.LineSegments(lines, new THREE.LineBasicMaterial({ color: 0x222222 }));
-      this.content.add(mesh, outline);
-      this.stones.set(stone.id, { mesh, outline });
+      const grid = new THREE.BufferGeometry();
+      grid.setAttribute("position", new THREE.Float32BufferAttribute(surfaceEdges(stone), 3));
+      const wire = new THREE.LineSegments(grid, new THREE.LineBasicMaterial({ color: 0x333333 }));
+      wire.visible = this.wireframe;
+      this.content.add(mesh, outline, wire);
+      this.stones.set(stone.id, { mesh, outline, wire });
     }
     if (data.primitive.triangles.length) {
       this.primitive = new THREE.Mesh(this.buffer(data.primitive),
@@ -111,9 +117,17 @@ export class WallViewer3D {
       const item = this.stones.get(stone.id);
       if (!item) return;
       item.mesh.visible = item.outline.visible = i < visibleCount && !(hideSnecks && stone.traits.is_sneck);
+      item.wire.visible = this.wireframe && item.mesh.visible;
       item.mesh.material.emissive.setHex(stone.id === selectedId ? 0x143458 : 0);
       item.outline.material.color.setHex(stone.id === selectedId ? 0x0645ad : 0x222222);
     });
+    this.draw();
+  }
+
+  /** Toggle source polygon edges without rebuilding geometry or changing picking. */
+  setWireframe(enabled) {
+    this.wireframe = enabled;
+    for (const item of this.stones.values()) item.wire.visible = enabled && item.mesh.visible;
     this.draw();
   }
 

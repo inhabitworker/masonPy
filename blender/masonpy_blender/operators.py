@@ -7,15 +7,19 @@ from .build import build_masonry
 from .mesh import apply_result
 from .properties import masonry_object, option_properties, recipe_from
 from .ui import draw_options
+from .sampling import SETTING_NAMES, update_sampling
+import json
 
 
-def prepare(options):
+def prepare(options, *, force_layout=False):
     """Generate and validate all islands before any scene datablocks are replaced."""
     return build_masonry(
         recipe_from(options),
         output=options.output,
         use_shape=options.use_shape,
         unit_scale=options.unit_scale,
+        saved_layout=json.loads(getattr(options, "saved_layout", "") or "null"),
+        force_layout=force_layout,
     )
 
 
@@ -56,11 +60,11 @@ class MESH_OT_add_masonry(bpy.types.Operator, AddObjectHelper):
 MESH_OT_add_masonry.__annotations__ = option_properties()
 
 
-class MESH_OT_regenerate_masonry(bpy.types.Operator):
-    """Replace generated mesh and groups using saved settings; retain object placement."""
+class MESH_OT_update_masonry_sampling(bpy.types.Operator):
+    """Update UV sampling without regenerating masonry or replacing mesh edits."""
 
-    bl_idname = "mesh.regenerate_masonry"
-    bl_label = "Rebuild Masonry"
+    bl_idname = "mesh.update_masonry_sampling"
+    bl_label = "Apply Masonry Texture Mapping"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -71,7 +75,35 @@ class MESH_OT_regenerate_masonry(bpy.types.Operator):
     def execute(self, context):
         obj = masonry_object(context)
         try:
-            result = prepare(obj.masonry)
+            update_sampling(obj.data, obj.masonry)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        applied = json.loads(obj.masonry.applied_recipe)
+        applied["texture"] = {name: getattr(obj.masonry, name) for name in SETTING_NAMES}
+        obj.masonry.applied_recipe = json.dumps(applied, sort_keys=True)
+        obj.update_tag()
+        return {"FINISHED"}
+
+
+class MESH_OT_regenerate_masonry(bpy.types.Operator):
+    """Replace generated mesh and groups using saved settings; retain object placement."""
+
+    bl_idname = "mesh.regenerate_masonry"
+    bl_label = "Update Masonry"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        obj = masonry_object(context)
+        return context.mode == "OBJECT" and obj is not None and obj.library is None
+
+    force_layout: bpy.props.BoolProperty(name="Regenerate Layout", default=False)
+
+    def execute(self, context):
+        obj = masonry_object(context)
+        try:
+            result = prepare(obj.masonry, force_layout=self.force_layout)
             apply_result(context, obj.masonry, result, obj=obj)
         except (ValueError, TypeError, RuntimeError, OverflowError) as error:
             self.report({"ERROR"}, str(error))

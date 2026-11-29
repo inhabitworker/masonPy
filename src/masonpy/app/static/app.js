@@ -227,7 +227,7 @@ export class WorkbenchApp {
     if (!wall.stones.some(stone => stone.id === this.selectedId)) this.selectedId = null;
     if (stage !== "3d") {
       this.viewer.setStage(stage);
-      this.viewer.render({ ...state, wall, contours: stage === "shape" ? state.shape.result?.stones : null },
+      this.viewer.render({ ...state, wall, surfaces: stage === "shape" ? state.shape.result?.surfaces : null, contours: stage === "shape" ? state.shape.result?.stones : null },
         this.visibleCount);
     }
     if (stage === "wall") this.details.render(state, this.visibleCount);

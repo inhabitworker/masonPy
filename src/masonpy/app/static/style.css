@@ -706,3 +706,14 @@ aside > .panel-heading { flex-shrink: 0; }
   #wall-library { justify-content: flex-start; }
   .header-exports { flex-wrap: wrap; }
 }
+
+/* Surface wireframes are presentation only; toggles never request processing. */
+.surface-grid { display: none; }
+.surface-wireframe .surface-grid { display: initial; }
+.surface-wireframe .stone { fill-opacity: .18; }
+#three-navigation { display: flex; align-items: center; gap: 1rem; }
+#three-navigation[hidden] { display: none; }
+
+#three-navigation label, #shape-wireframe-control { display: inline-flex; align-items: center; gap: .35rem; }
+#shape-wireframe-control[hidden] { display: none; }
+#three-navigation input, #shape-wireframe-control input { width: auto; margin: 0; }

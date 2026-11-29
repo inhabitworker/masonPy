@@ -5,7 +5,9 @@ import json
 import bpy
 
 from .build import FACE_ROLES
+from .live import apply_live_modifier, live_group
 from .properties import copy_options, snapshot
+from .sampling import write_source_uv, update_sampling
 
 
 def make_mesh(name, indexed):
@@ -23,7 +25,20 @@ def make_mesh(name, indexed):
         ):
             attribute = mesh.attributes.new(name, data_type, "FACE")
             attribute.data.foreach_set("value", values)
+        if indexed.parts:
+            period = mesh.attributes.new("masonpy_relief_period", "FLOAT", "POINT")
+            period.data.foreach_set("value", [indexed.texture_period] * len(mesh.vertices))
+            for name, data_type, field, values in (
+                ("masonpy_relief_front", "FLOAT", "value", [float(part == 0) for part in indexed.parts]),
+                ("masonpy_part", "INT", "value", indexed.parts),
+                ("masonpy_point_stone_id", "INT", "value", indexed.point_ids),
+                ("masonpy_unit_offset", "FLOAT_VECTOR", "vector",
+                 [component for vector in indexed.offsets for component in vector]),
+            ):
+                attribute = mesh.attributes.new(name, data_type, "POINT")
+                attribute.data.foreach_set(field, values)
         mesh["masonry_role_labels"] = json.dumps(FACE_ROLES, sort_keys=True)
+        write_source_uv(mesh, indexed)
         return mesh
     except Exception:
         bpy.data.meshes.remove(mesh)
@@ -48,8 +63,10 @@ def remove_unused(mesh):
 def apply_result(context, options, result, *, obj=None, matrix=None):
     """Prepare meshes before touching the scene; preserve the root object on rebuild."""
     recipe, stones, core, diagnostics = result
+    group = live_group(options.mode == "projected" and options.primitive != "none") if options.output == "LIVE" else None
     stone_mesh = make_mesh("Masonry · Stones", stones)
     try:
+        update_sampling(stone_mesh, options)
         core_mesh = make_mesh("Masonry · Core", core) if core.faces else None
     except Exception:
         remove_unused(stone_mesh)
@@ -94,13 +111,15 @@ def apply_result(context, options, result, *, obj=None, matrix=None):
             previous = old_core.data
             bpy.data.objects.remove(old_core, do_unlink=True)
             remove_unused(previous)
+    apply_live_modifier(obj, result, group, options)
     # Copy only after successful geometry preparation; settings survive save/reopen.
     copy_options(options, obj.masonry)
     obj.masonry.is_masonry = True
     obj.masonry.core_object = core_obj
     obj.masonry.applied_recipe = snapshot(obj.masonry)
     obj["masonry_config"] = json.dumps(recipe, sort_keys=True)
-    obj["masonry_diagnostics"] = json.dumps(diagnostics, sort_keys=True)
+    obj.masonry.saved_layout = json.dumps(diagnostics["layout"], sort_keys=True)
+    obj["masonry_diagnostics"] = json.dumps({k: v for k, v in diagnostics.items() if k != "layout"}, sort_keys=True)
     obj["masonry_stone_count"] = diagnostics["stone_count"]
     obj["masonry_output"] = options.output
     remove_unused(old_mesh)

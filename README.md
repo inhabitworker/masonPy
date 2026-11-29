@@ -36,6 +36,24 @@ their diagnostics. Events follow the final message after generation. Scrolling
 up pauses following, and reaching the bottom or starting another placement action
 resumes it.
 
+New app recipes use **Resolution = 1** in Shape. This creates an early
+wall-aligned 2D cell grid, with comparable density across differently sized stones.
+Shared boundary distortion warps that grid into each stone; mortar and corner
+softening trim perimeter cells. The Shape view shows its internal edges. Higher
+resolution adds density (and costs roughly with resolution squared). The logical
+wall, occupancy, stone IDs and generator RNG are unchanged.
+
+3D projects these same cells onto an analytic rounded-square profile without
+inserting extra strips at rounded corners. Roundness controls shape; resolution
+controls sampling and therefore visible faceting. Interior faces remain quads;
+trimmed boundary cells may be triangles or n-gons. Render and triangle-export
+buffers remain triangulated. Explicit front chamfers retain their existing
+specialized meshing path. The legacy faces-per-corner control only affects legacy
+meshing, selected with Resolution 0. For Python compatibility, direct `shape_wall()`
+calls still default to spacing 0; pass `surface_spacing=1` to opt in. The app and
+Blender defaults opt in automatically. Sampling rejects folds and builds over
+250,000 reference cells rather than silently dropping geometry.
+
 The header follows **Wall → Shape → 3D**. Wall describes integer occupancy;
 Shape applies shared fractional distortion and then mortar inset to independent
 2D contours; 3D builds meshes from the
@@ -303,3 +321,7 @@ SVG, JSON and STL exports are implemented. STL validates each shell separately;
 separate/contacting shells and practical printing constraints still need review
 in the slicer. Config JSON stores parameter combinations; exact wall history remains
 server-session state.
+
+The Resolution control is the reciprocal of stored `surface_spacing`; existing
+recipes keep their original density. Wireframe toggles in the web Shape and 3D
+views show the surface cell boundaries without regenerating geometry.

@@ -1,4 +1,4 @@
-"""Build a self-contained Blender 5.1/macOS Apple Silicon extension from this checkout."""
+"""Build a self-contained Blender 5.1–5.3/macOS Apple Silicon extension from this checkout."""
 
 import argparse
 from pathlib import Path

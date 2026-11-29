@@ -17,6 +17,7 @@ DEFAULT_WALL_SETTINGS = {"generator": "running_bond", "width": 104, "height": 60
 
 DEFAULT_SHAPE_SETTINGS = {
     "joint_width": 0.2,
+    "surface_spacing": 1.0,
     "distortion": 0,
     "seed": 1,
     "variation_scale": 6,

@@ -19,6 +19,16 @@ from masonpy.configuration import (
 from masonpy.generators.catalog import GENERATOR_DEFINITIONS, get_generator_definition
 
 
+def resolution_from(options):
+    """Expose samples per unit while retaining existing saved spacing values."""
+    return 1 / options.surface_spacing if options.surface_spacing else 0
+
+
+def set_resolution(options, value):
+    """Convert the displayed resolution; zero retains legacy meshing."""
+    options.surface_spacing = 1 / value if value else 0
+
+
 def option_properties():
     """Create fresh RNA definitions for both Add's redo panel and persistent settings."""
     shape, build, wall = (
@@ -27,6 +37,21 @@ def option_properties():
         DEFAULT_WALL_SETTINGS,
     )
     props = {
+        "texture_mode": EnumProperty(
+            name="Sampling", items=[
+                ("CONTINUOUS", "Continuous", "One texture field across the wall"),
+                ("STONE", "Per stone", "Seeded independent texture offset for each stone"),
+            ], default="STONE",
+        ),
+        "texture_size": FloatProperty(
+            name="Texture size", default=6, min=0.000001, soft_max=100,
+            description="Grid units covered by one texture repeat, equal in both axes",
+        ),
+        "texture_seed": IntProperty(name="Texture seed", default=1, min=0),
+        "texture_rotation": BoolProperty(
+            name="Random rotation", default=False,
+            description="Rotate texture sampling independently for each stone",
+        ),
         "generator": EnumProperty(
             name="Pattern",
             items=[(g.id, g.label, g.category) for g in GENERATOR_DEFINITIONS],
@@ -48,11 +73,16 @@ def option_properties():
                 ),
                 (
                     "SOLID",
-                    "Extruded stones",
+                    "Baked extruded stones",
                     "Closed stone shells with optional backing",
                 ),
+                (
+                    "LIVE",
+                    "Live masonry",
+                    "Editable stone depth and column backing in Geometry Nodes",
+                ),
             ],
-            default="SOLID",
+            default="LIVE",
         ),
         "use_shape": BoolProperty(
             name="Apply Shape styling",
@@ -66,6 +96,18 @@ def option_properties():
             soft_max=1,
             subtype="DISTANCE",
             description="Size of one grid unit in Blender units; with metric scale 1 this is metres",
+        ),
+        "surface_resolution": FloatProperty(
+            name="Resolution", min=0, soft_max=8, get=resolution_from, set=set_resolution,
+            description="Surface samples per grid unit; higher values add density; 0 uses legacy meshing",
+        ),
+        "surface_spacing": FloatProperty(
+            name="Surface spacing", default=shape["surface_spacing"], min=0, soft_max=8,
+            description="Early 2D grid spacing before distortion and projection; 0 uses legacy meshing",
+        ),
+        "subdivision_level": IntProperty(
+            name="Level", default=0, min=0, max=6,
+            description="Additional Simple subdivision in Geometry Nodes",
         ),
         "joint_width": FloatProperty(
             name="Mortar gap", default=shape["joint_width"], min=0, soft_max=1
@@ -120,7 +162,7 @@ def option_properties():
                 ("solid", "Solid core", "Separate solid column core"),
                 ("tube", "Tube core", "Separate hollow column core"),
             ],
-            default=build["primitive"],
+            default="none",
         ),
         "tube_thickness": FloatProperty(
             name="Core thickness",
@@ -186,9 +228,13 @@ def snapshot(options):
     return json.dumps(
         dict(
             recipe=recipe_from(options),
+            subdivision_level=options.subdivision_level,
             output=options.output,
             use_shape=options.use_shape,
             unit_scale=options.unit_scale,
+            texture={name: getattr(options, name) for name in (
+                "texture_mode", "texture_size", "texture_seed", "texture_rotation"
+            )},
         ),
         sort_keys=True,
     )
@@ -205,6 +251,7 @@ class MasonrySettings(bpy.types.PropertyGroup):
 
     is_masonry: BoolProperty(default=False, options={"HIDDEN"})
     applied_recipe: StringProperty(options={"HIDDEN"})
+    saved_layout: StringProperty(options={"HIDDEN"})
     core_object: PointerProperty(type=bpy.types.Object, options={"HIDDEN"})
 
 

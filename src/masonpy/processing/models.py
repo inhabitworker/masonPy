@@ -20,10 +20,12 @@ class ShapeSettings:
     seed: int = 1
     variation_scale: float = 6.0
     corner_softening: float = 0.0
+    surface_spacing: float = 0.0
 
     def __post_init__(self) -> None:
         """Reject invalid drafts before constructing topology or changing any applied result."""
         for name in (
+            "surface_spacing",
             "joint_width",
             "distortion",
             "variation_scale",
@@ -37,6 +39,8 @@ class ShapeSettings:
             ):
                 raise ValueError(f"{name.replace('_', ' ')} must be a finite number")
             object.__setattr__(self, name, float(value))
+        if self.surface_spacing < 0:
+            raise ValueError("surface spacing must be non-negative")
         if self.joint_width < 0:
             raise ValueError("joint width must be non-negative")
         if not 0 <= self.distortion <= 1:
@@ -137,6 +141,7 @@ class ShapedWall:
     settings: ShapeSettings
     statistics: ShapeStatistics
     unsoftened_stones: tuple[ShapedStone, ...] | None
+    surfaces: dict | None
 
     def __init__(
         self,
@@ -147,6 +152,7 @@ class ShapedWall:
         settings: ShapeSettings | None = None,
         statistics: ShapeStatistics | None = None,
         unsoftened_stones: tuple[ShapedStone, ...] | None = None,
+        surfaces: dict | None = None,
     ) -> None:
         """Capture an applied result while preserving the original constructor contract."""
         if settings is None:
@@ -160,6 +166,7 @@ class ShapedWall:
         object.__setattr__(self, "settings", settings)
         object.__setattr__(self, "statistics", statistics or ShapeStatistics())
         object.__setattr__(self, "unsoftened_stones", unsoftened_stones)
+        object.__setattr__(self, "surfaces", surfaces)
 
     @property
     def joint_width(self) -> float:
@@ -176,6 +183,8 @@ class ShapedWall:
             "statistics": self.statistics.to_dict(),
             "stones": [stone.to_dict() for stone in self.stones],
         }
+        if self.surfaces is not None:
+            result["surfaces"] = self.surfaces
         if self.unsoftened_stones is not None:
             result["unsoftened_stones"] = [
                 stone.to_dict() for stone in self.unsoftened_stones

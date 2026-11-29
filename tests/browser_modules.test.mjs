@@ -311,11 +311,11 @@ test("STL export permits closed core builds while retaining depth and stale-sour
 
 test("Shape drafts retain fractional parameters and an independent integer seed", () => {
   const original = globalThis.document;
-  const values = { "#joint-width": "0.125", "#shape-distortion": "0.37", "#shape-seed": "12", "#variation-scale": "4.5", "#corner-softening":"0.6" };
+  const values = { "#surface-resolution": "4", "#joint-width": "0.125", "#shape-distortion": "0.37", "#shape-seed": "12", "#variation-scale": "4.5", "#corner-softening":"0.6" };
   globalThis.document = { querySelector: selector => ({ value: values[selector] }) };
   try {
     const panel = Object.create(StagePanel.prototype);
-    assert.deepEqual(panel.payload("shape"), { joint_width: .125, distortion: .37, seed: 12, variation_scale: 4.5, corner_softening: .6 });
+    assert.deepEqual(panel.payload("shape"), { surface_spacing: .25, joint_width: .125, distortion: .37, seed: 12, variation_scale: 4.5, corner_softening: .6 });
   } finally { globalThis.document = original; }
 });
 
@@ -787,4 +787,19 @@ test("analysis colours apply only to Wall and do not alter the shared stone colo
     checked = false;
     assert.equal(viewer.stoneColour(2), "original-2");
   } finally { globalThis.document = original; }
+});
+
+const { surfaceEdges } = await load("surface_edges");
+test("wireframe uses polygon boundaries without triangle diagonals", () => {
+  const data = { vertices: [[0,0,0],[1,0,0],[1,1,0],[0,1,0]],
+    triangles: [[0,1,2],[0,2,3]], faces: [[0,1,2,3]] };
+  assert.equal(surfaceEdges(data).length, 4*6);
+  delete data.faces;
+  assert.equal(surfaceEdges(data).length, 5*6);
+});
+const { inverseResolution } = await load("stages");
+test("resolution inversely maps saved spacing including legacy zero", () => {
+  assert.equal(inverseResolution(4), .25);
+  assert.equal(inverseResolution(.25), 4);
+  assert.equal(inverseResolution(0), 0);
 });

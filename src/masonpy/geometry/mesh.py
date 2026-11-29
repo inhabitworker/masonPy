@@ -21,6 +21,8 @@ class SurfaceMesh:
     outlines: list[tuple[float, float, float]] = field(default_factory=list)
     face_roles: list[str] = field(default_factory=list)
 
+    patches: dict = field(default_factory=dict)
+
     def quad(
         self,
         a: tuple[float, float, float],
@@ -33,6 +35,7 @@ class SurfaceMesh:
         """Counter-clockwise boundary viewed from the intended outside."""
         i = len(self.vertices)
         self.vertices.extend((a, b, c, d))
+        self.patches[len(self.triangles)] = ((i, i + 1, i + 2, i + 3), 2, role)
         self.triangles.extend(((i, i + 1, i + 2), (i, i + 2, i + 3)))
         self.face_roles.extend((role, role))
 
@@ -42,7 +45,9 @@ class SurfaceMesh:
         """Append one visible outline segment as a pair of 3D endpoints."""
         self.outlines.extend((a, b))
 
-    def to_dict(self, *, include_roles: bool = False) -> dict[str, Any]:
+    def to_dict(
+        self, *, include_roles: bool = False, include_polygons: bool = False
+    ) -> dict[str, Any]:
         """Return a JSON-ready representation of the current object or snapshot."""
         result = {
             "vertices": self.vertices,
@@ -54,4 +59,14 @@ class SurfaceMesh:
             if len(self.face_roles) != len(self.triangles):
                 raise ValueError("Mesh face roles do not match triangles")
             result["face_roles"] = self.face_roles
+        if include_polygons:
+            faces, roles, index = [], [], 0
+            while index < len(self.triangles):
+                face, count, role = self.patches.get(
+                    index, (self.triangles[index], 1, self.face_roles[index])
+                )
+                faces.append(face)
+                roles.append(self.face_roles[index])
+                index += count
+            result["faces"], result["polygon_roles"] = faces, roles
         return result
