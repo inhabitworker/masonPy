@@ -1,16 +1,46 @@
 """Translate prepared islands to Blender meshes and replace owned scene data."""
 
+from itertools import groupby
 import json
+import math
 
 import bpy
 
-from .build import FACE_ROLES
+from .build import FACE_ROLES, FRONT_RIM, RIM_POSITION, RIM_SCALE
 from .live import apply_live_modifier, live_group
 from .properties import copy_options, snapshot
 from .sampling import write_source_uv, update_sampling
 
 
-def make_mesh(name, indexed):
+def write_rim_sampling(mesh, indexed, grid_unit):
+    """Fit each stone in an isolated tile for one Blender proximity query."""
+    positions, scales = [], []
+    tiles_per_axis = math.ceil(len(set(indexed.point_ids)) ** (1 / 3))
+    points_by_stone = groupby(zip(indexed.point_ids, indexed.vertices), key=lambda pair: pair[0])
+    for tile, (stone_id, entries) in enumerate(points_by_stone):
+        points = [point for _, point in entries]
+        if stone_id < 0:
+            positions.extend((0, 0, 0) * len(points))
+            scales.extend([0] * len(points))
+            continue
+        bounds = [(min(axis), max(axis)) for axis in zip(*points)]
+        span = 4 * max(high - low for low, high in bounds)
+        row, x = divmod(tile, tiles_per_axis)
+        z, y = divmod(row, tiles_per_axis)
+        origin = (x, y, z)
+        # A stone fits in a quarter of its tile. Its farthest possible rim is
+        # still closer than an edge in any other tile, even at zero mortar.
+        for point in points:
+            positions.extend(base + (coordinate - low) / span
+                             for base, coordinate, (low, _) in zip(origin, point, bounds))
+        scales.extend([span / grid_unit] * len(points))
+    position = mesh.attributes.new(RIM_POSITION, "FLOAT_VECTOR", "POINT")
+    position.data.foreach_set("vector", positions)
+    scale = mesh.attributes.new(RIM_SCALE, "FLOAT", "POINT")
+    scale.data.foreach_set("value", scales)
+
+
+def make_mesh(name, indexed, *, grid_unit=1):
     """Create an unlinked mesh with face attributes, preserving prepared triangle order."""
     mesh = bpy.data.meshes.new(name)
     try:
@@ -26,8 +56,13 @@ def make_mesh(name, indexed):
             attribute = mesh.attributes.new(name, data_type, "FACE")
             attribute.data.foreach_set("value", values)
         if indexed.parts:
+            rim = mesh.attributes.new(FRONT_RIM, "FLOAT", "EDGE")
+            rim.data.foreach_set("value", [float(edge.key in indexed.front_rim) for edge in mesh.edges])
             period = mesh.attributes.new("masonpy_relief_period", "FLOAT", "POINT")
             period.data.foreach_set("value", [indexed.texture_period] * len(mesh.vertices))
+            unit = mesh.attributes.new("masonpy_grid_unit", "FLOAT", "POINT")
+            unit.data.foreach_set("value", [grid_unit] * len(mesh.vertices))
+            write_rim_sampling(mesh, indexed, grid_unit)
             for name, data_type, field, values in (
                 ("masonpy_relief_front", "FLOAT", "value", [float(part == 0) for part in indexed.parts]),
                 ("masonpy_part", "INT", "value", indexed.parts),
@@ -64,7 +99,7 @@ def apply_result(context, options, result, *, obj=None, matrix=None):
     """Prepare meshes before touching the scene; preserve the root object on rebuild."""
     recipe, stones, core, diagnostics = result
     group = live_group(options.mode == "projected" and options.primitive != "none") if options.output == "LIVE" else None
-    stone_mesh = make_mesh("Masonry · Stones", stones)
+    stone_mesh = make_mesh("Masonry · Stones", stones, grid_unit=options.unit_scale)
     try:
         update_sampling(stone_mesh, options)
         core_mesh = make_mesh("Masonry · Core", core) if core.faces else None

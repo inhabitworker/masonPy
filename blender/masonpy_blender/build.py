@@ -13,6 +13,9 @@ from masonpy.configuration import configuration
 from masonpy.generators.catalog import get_generator_definition
 
 FACE_ROLES = {"front": 1, "back": 2, "side": 3, "bevel": 4, "core": 5}
+FRONT_RIM = "masonpy_front_rim"
+RIM_POSITION = "masonpy_rim_position"
+RIM_SCALE = "masonpy_rim_scale"
 GROUP_NAMES = {
     "front": "Front",
     "back": "Back",
@@ -35,38 +38,23 @@ class IndexedMesh:
     offsets: list = field(default_factory=list)
     point_ids: list = field(default_factory=list)
     parts: list = field(default_factory=list)
+    front_rim: set = field(default_factory=set)
     source_uvs: list = field(default_factory=list)
     texture_period: float = 0
 
-    def live_stone(self, first_vertex, first_face, stone_id, vectors):
-        """Prepare a closed shell with coincident front/back positions for live depth."""
-        end = len(self.vertices)
-        count = end - first_vertex
+    def live_stone(self, first_vertex, stone_id, vectors):
+        """Attach projection data to one editable stone sheet."""
+        count = len(vectors)
         self.offsets.extend(vectors)
-        self.offsets.extend([(0, 0, 0)] * count)
-        self.point_ids.extend([stone_id] * (2 * count))
+        self.point_ids.extend([stone_id] * count)
         # Parts: front 0, back 1, solid backing 2, tube backing 3.
-        self.parts.extend([0] * count + [1] * count)
-        self.vertices.extend(self.vertices[first_vertex:end])
-        self.source_uvs.extend(self.source_uvs[first_vertex:end])
-        fronts = self.faces[first_face:]
-        edges = {(a, b) for face in fronts for a, b in zip(face, face[1:] + face[:1])}
-        back_faces = [tuple(v + count for v in reversed(face)) for face in fronts]
-        sides = []
-        for a, b in sorted(edges):
-            if (b, a) in edges:
-                continue
-            sides.append((b, a, a + count, b + count))
-        self.faces.extend(back_faces + sides)
-        self.roles.extend([FACE_ROLES["back"]] * len(back_faces))
-        self.roles.extend([FACE_ROLES["side"]] * len(sides))
-        self.stone_ids.extend([stone_id] * (len(back_faces) + len(sides)))
-        self.snecks.extend([self.snecks[first_face]] * (len(back_faces) + len(sides)))
-        self.groups.setdefault("Back", set()).update(range(end, end + count))
-        self.groups.setdefault("Sides", set()).update(v for face in sides for v in face)
-        for name in ("Masonry", f"Stone {stone_id:05d}"):
-            self.groups[name].update(range(end, end + count))
-        self.groups.setdefault("Extruded Stones", set()).update(range(first_vertex, end + count))
+        self.parts.extend([0] * count)
+        # The live modifier fills these groups on evaluated geometry only.
+        self.groups.setdefault("Back", set())
+        self.groups.setdefault("Sides", set())
+        self.groups.setdefault("Extruded Stones", set()).update(
+            range(first_vertex, first_vertex + count)
+        )
 
     def live_backing(self, geometry, scale):
         """Provide backing connectivity and the inner rim's unit thickness vectors."""
@@ -100,7 +88,7 @@ class IndexedMesh:
         """Weld only this island at float32 host precision; validate its edge incidence."""
         raw = surface["vertices"]
         if not raw:
-            return
+            return []
         extent = max(max(p[i] for p in raw) - min(p[i] for p in raw) for i in range(3))
         tolerance = max(extent * 1e-9, 1e-12)
         canonical, indices, seen = {}, [], {}
@@ -122,8 +110,15 @@ class IndexedMesh:
             surface.get("polygon_roles", surface["face_roles"]), strict=True
         ):
             face = tuple(indices[i] for i in triangle)
-            if len(set(face)) < 3:
+            distinct = len(set(face))
+            if distinct != len(face):
+                # A short boundary edge can collapse when converted to float32.
+                # Remove the zero-length step, including across the closing edge.
+                face = tuple(point for i, point in enumerate(face) if point != face[i - 1])
+            if distinct < 3:
                 continue
+            if distinct != len(face):
+                raise ValueError(f"Stone {stone_id}: face boundary pinches at Blender precision")
             # Polygon boundary samples may be collinear; use the whole face area.
             points = [self.vertices[i] for i in face]
             normal = [sum((a[(j+1)%3]-b[(j+1)%3]) * (a[(j+2)%3]+b[(j+2)%3])
@@ -153,6 +148,26 @@ class IndexedMesh:
         self.groups.setdefault("Masonry" if stone_id >= 0 else "Core", set()).update(
             seen.values()
         )
+        return [(a, b) for a, b in edges if not edges[b, a]]
+
+    def mark_corners(self, boundary, *, full_ring):
+        """Select distinct turns before column mapping can introduce apparent corners."""
+        corners = self.groups.setdefault("Corners", set())
+        previous = {b: a for a, b in boundary}
+        for b, c in boundary:
+            a = previous.get(b)
+            if a is None:
+                continue
+            x, y = self.source_uvs[b]
+            ax, ay = self.source_uvs[a][0] - x, self.source_uvs[a][1] - y
+            cx, cy = self.source_uvs[c][0] - x, self.source_uvs[c][1] - y
+            if full_ring:
+                ax = math.remainder(ax, self.texture_period)
+                cx = math.remainder(cx, self.texture_period)
+            # Select turns of at least 45 degrees, skipping collinear grid points.
+            length_product = math.hypot(ax, ay) * math.hypot(cx, cy)
+            if length_product and ax * cx + ay * cy >= -length_product / math.sqrt(2):
+                corners.add(b)
 
 
 def blender_point(point, scale):
@@ -220,7 +235,9 @@ def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1, sav
         layout = saved_layout["wall"]
     else:
         layout = json.loads(generate_layout(key))
-    shape_settings = recipe["shape"] if use_shape else dict(surface_spacing=recipe["shape"]["surface_spacing"])
+    shape_settings = dict(recipe["shape"]) if use_shape else dict(surface_spacing=recipe["shape"]["surface_spacing"])
+    if output != "SOLID":
+        shape_settings["corner_softening"] = 0
     wall, source = styled_layout(key, json.dumps(layout, sort_keys=True), json.dumps(shape_settings, sort_keys=True))
     settings = dict(recipe["build"])
     primitive = settings.pop("primitive")
@@ -241,8 +258,8 @@ def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1, sav
     sources = {s.id: s for s in wall.stones}
     for surface in geometry["stones"]:
         stone_id = surface["id"]
-        first_vertex, first_face = len(stones.vertices), len(stones.faces)
-        stones.append(
+        first_vertex = len(stones.vertices)
+        boundary = stones.append(
             surface,
             stone_id,
             unit_scale,
@@ -257,9 +274,14 @@ def build_masonry(recipe, *, output="SOLID", use_shape=True, unit_scale=0.1, sav
             if projection.mode == "projected":
                 x += round((center - x) / wall.width) * wall.width
             stones.source_uvs.append((x, y))
-        if live and len(stones.faces) > first_face:
+        if output != "SOLID":
+            stones.mark_corners(
+                boundary, full_ring=bool(stones.texture_period and stone.width == wall.width)
+            )
+        if live:
             vectors = [projection.vectors[v] for v in stones.vertices[first_vertex:]]
-            stones.live_stone(first_vertex, first_face, stone_id, vectors)
+            stones.live_stone(first_vertex, stone_id, vectors)
+            stones.front_rim.update(tuple(sorted(edge)) for edge in boundary)
     if live and projection.mode == "projected" and recipe["build"]["primitive"] != "none":
         stones.live_backing(projection, unit_scale)
     core.append(geometry["primitive"], -1, unit_scale, closed=True)

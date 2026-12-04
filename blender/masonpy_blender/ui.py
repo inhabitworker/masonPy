@@ -3,7 +3,11 @@
 import bpy
 from masonpy.generators.catalog import get_generator_definition
 
+from .build import RIM_POSITION
+from .cage import cage_modifier, owned_cage
+from .coarsen import coarsen_modifiers
 from .properties import masonry_object, snapshot
+from .relief import GROUP_VERSION as RELIEF_VERSION, relief_modifier
 
 
 def draw_options(layout, options):
@@ -14,7 +18,11 @@ def draw_options(layout, options):
     layout.prop(options, "width")
     layout.prop(options, "height")
     layout.prop(options, "unit_scale")
-    layout.prop(options, "output")
+    row = layout.row(align=True)
+    row.prop_enum(options, "output", "LIVE")
+    row.prop_enum(options, "output", "SURFACE")
+    if options.output == "SOLID":
+        layout.label(text="Saved baked geometry")
     definition = get_generator_definition(options.generator)
     box = layout.box()
     box.label(text="Wall pattern")
@@ -26,7 +34,7 @@ def draw_options(layout, options):
     box.prop(options, "use_shape")
     column = box.column()
     column.enabled = options.use_shape
-    for name in ("joint_width", "distortion", "corner_softening"):
+    for name in ("joint_width", "distortion"):
         column.prop(options, name)
     if options.show_advanced:
         column.prop(options, "shape_seed")
@@ -49,23 +57,11 @@ def draw_options(layout, options):
     column.prop(options, "texture_rotation")
     if getattr(options, "is_masonry", False):
         box.operator("mesh.update_masonry_sampling", text="Apply Texture Mapping")
-    box = layout.box()
-    box.label(text="Extrusion / backing")
     if options.output == "LIVE":
+        box = layout.box()
         box.prop(options, "subdivision_level")
-    box.enabled = options.output != "SURFACE"
-    for name in ("depth", "depth_variation"):
-        box.prop(options, name)
-    if options.output == "SOLID":
-        box.prop(options, "bevel")
-    if options.show_advanced or options.output == "LIVE":
-        box.prop(options, "detail_seed")
-    column = box.column()
-    column.enabled = options.mode == "projected"
-    column.prop(options, "primitive")
-    row = column.row()
-    row.enabled = options.primitive == "tube"
-    row.prop(options, "tube_thickness")
+        if options.mode == "projected":
+            box.prop(options, "primitive")
     layout.prop(options, "show_advanced")
 
 
@@ -98,7 +94,29 @@ class VIEW3D_PT_masonry(bpy.types.Panel):
             icon="INFO",
         )
         column.operator("mesh.regenerate_masonry", icon="FILE_REFRESH")
-        if options.output == "LIVE":
-            column.operator("mesh.add_masonry_relief")
+        if obj.get("masonry_output") in {"LIVE", "SURFACE"}:
+            has_cage = owned_cage(obj) is not None and cage_modifier(obj) is not None
+            column.operator("mesh.masonry_cage", icon="MESH_CUBE",
+                            text="Select Deform Cage" if has_cage else "Add Deform Cage")
+        if obj.get("masonry_output") == "LIVE":
+            finish = column.box()
+            finish.label(text="Front Finish")
+            relief = relief_modifier(obj)
+            if RIM_POSITION not in obj.data.attributes:
+                finish.label(text="Update Masonry for new relief controls", icon="INFO")
+            elif relief is None:
+                row = finish.row(align=True)
+                row.operator("mesh.add_masonry_relief").quarry_face = False
+                row.operator("mesh.add_masonry_relief", text="Add Quarry Face").quarry_face = True
+            elif relief.node_group.get("masonpy_relief") < RELIEF_VERSION:
+                finish.operator("mesh.add_masonry_relief", text="Update Relief Controls")
+            coarsening = coarsen_modifiers(obj)
+            if coarsening:
+                dissolve = next((m for m in coarsening if m.type == "DECIMATE"), None)
+                if dissolve is not None:
+                    finish.prop(dissolve, "angle_limit", text="Front Coarsening Angle")
+                finish.operator("mesh.masonry_front_coarsening", text="Remove Front Coarsening").remove = True
+            else:
+                finish.operator("mesh.masonry_front_coarsening", text="Add Front Coarsening").remove = False
         column.operator("mesh.regenerate_masonry", text="Regenerate Layout").force_layout = True
         column.label(text="Updates retain layout; replace mesh edits and weights", icon="INFO")

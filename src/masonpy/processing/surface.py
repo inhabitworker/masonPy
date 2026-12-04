@@ -1,12 +1,52 @@
 """Early per-stone quad grids, warped in 2D before contour trimming and projection."""
 
 from bisect import bisect_right
+from collections import Counter, defaultdict
 import math
 
 from .field import PRECISION
-from .validation import area2, clipper, fixed_path
+from .validation import area2, clipper, fixed_path, validate_path
 
 MAX_SURFACE_CELLS = 250_000
+
+
+def snap_boundary_intersections(faces, contour, distance, stone_id):
+    """Absorb short sampling edges into their original contour corner."""
+    edges = Counter((a, b) for face in faces for a, b in zip(face, face[1:] + face[:1]))
+    corners = set(contour)
+    candidates = defaultdict(set)
+    for a, b in edges:
+        if not edges[b, a] and (a in corners) != (b in corners) and math.dist(a, b) <= distance:
+            corner, intersection = (a, b) if a in corners else (b, a)
+            candidates[intersection].add(corner)
+    snaps = {point: next(iter(anchors)) for point, anchors in candidates.items() if len(anchors) == 1}
+    if not snaps:
+        return faces
+
+    # Apply each snap to every incident cell, including those on interior edges.
+    cleaned = []
+    try:
+        for face in faces:
+            mapped = [snaps.get(point, point) for point in face]
+            if mapped != face:
+                mapped = [point for i, point in enumerate(mapped) if point != mapped[i - 1]]
+                validate_path(mapped, stone_id)
+            cleaned.append(mapped)
+    except ValueError:
+        return faces
+
+    expected = Counter()
+    for (a, b), count in edges.items():
+        if not edges[b, a]:
+            a, b = snaps.get(a, a), snaps.get(b, b)
+            if a != b:
+                expected[a, b] += count
+    actual = Counter((a, b) for face in cleaned for a, b in zip(face, face[1:] + face[:1]))
+    if any(count != 1 for count in actual.values()):
+        return faces
+    if Counter({edge: count for edge, count in actual.items() if edge[::-1] not in actual}) != expected:
+        return faces
+    return cleaned
 
 
 def knots(lo, hi, spacing, extra=()):
@@ -142,10 +182,14 @@ def sample_surfaces(source, contours, spacing, topology=None, boundaries=None):
                     if area2(face) < 0:
                         face.reverse()
                     if area2(face):
-                        faces.append(
-                            tuple((x / PRECISION, y / PRECISION) for x, y in face)
-                        )
+                        faces.append([tuple(point) for point in face])
         if not faces:
             raise ValueError(f"Stone {stone.id}: sampling produced no surface")
-        result[stone.id] = tuple(faces)
+        if topology and targets[stone.id] != warped[stone.id]:
+            # Limit cleanup to a small fraction of one cell or the stone span.
+            distance = 0.02 * min(spacing, stone.width, stone.height) * PRECISION
+            faces = snap_boundary_intersections(faces, contour, distance, stone.id)
+        result[stone.id] = tuple(
+            tuple((x / PRECISION, y / PRECISION) for x, y in face) for face in faces
+        )
     return result

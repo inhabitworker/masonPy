@@ -4,18 +4,21 @@ import math as constants
 
 import bpy
 
+from .build import FRONT_RIM, RIM_POSITION, RIM_SCALE
+from .live import set_input
 from .properties import masonry_object
 from .sampling import CONTINUOUS, STONES
 
 NAME = "MasonPy · Relief"
+GROUP_VERSION = 2
 
 
 def build_relief(group):
     """Build a native height sampler and apply its scalar along the selected direction."""
 
-    def socket(name, kind, default=None, *, minimum=None, description=""):
+    def socket(name, kind, default=None, *, minimum=None, description="", parent=None):
         item = group.interface.new_socket(
-            name=name, in_out="INPUT", socket_type="NodeSocket" + kind
+            name=name, in_out="INPUT", socket_type="NodeSocket" + kind, parent=parent
         )
         item.description = description
         if default is not None:
@@ -72,7 +75,7 @@ def build_relief(group):
         return item
 
     socket("Geometry", "Geometry")
-    source = menu("Source", ("Procedural", "Image"), -1250, 200)
+    source = menu("Source", ("Procedural", "Image", "Quarry Faced"), -1250, 200)
     sampling = menu("Sampling", ("Continuous", "Per Stone"), -1500, -100)
     direction = menu("Direction", ("Front Direction", "Vertex Normals"), 350, -550)
     socket(
@@ -96,10 +99,21 @@ def build_relief(group):
         description="Feature size in wall grid units",
     )
     socket("Grain Amount", "Float", 0.3, minimum=0)
-    socket("Strength", "Float", 0.015, description="Relief height in object units")
+    socket("Strength", "Float", 0.25, description="Relief height in masonry grid units by default")
+    socket("Use Object Units", "Bool", False, description="Interpret Strength in Blender object units")
     midpoint = socket("Midlevel", "Float", 0.5, minimum=0)
     midpoint.max_value = 1
     socket("Inward Only", "Bool", False, description="Clamp outward relief to zero")
+    edges = group.interface.new_panel("Edges and Thickness")
+    socket("Edge Margin", "Float", 0, minimum=0, parent=edges,
+           description="Width of the undisturbed perimeter in grid units")
+    socket("Edge Fade", "Float", 0.25, minimum=0, parent=edges,
+           description="Transition width beyond the margin in grid units")
+    socket("Limit Inward Depth", "Bool", True, parent=edges,
+           description="Limit inward relief using the actual local stone depth")
+    minimum = socket("Minimum Thickness", "Float", 0.25, minimum=0, parent=edges,
+                     description="Fraction of existing thickness to retain when cutting inward")
+    minimum.max_value = 1
     group.interface.new_socket(
         name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry"
     )
@@ -169,20 +183,36 @@ def build_relief(group):
         -300,
         180,
     )
-    height = switch("FLOAT", source.outputs[0], procedural, image_sample, 530, 180)
+    facets = node("ShaderNodeTexVoronoi", "Angular fracture facets", -580, -1120,
+                  voronoi_dimensions="3D", feature="DISTANCE_TO_EDGE")
+    connect(coordinates, facets.inputs["Vector"])
+    connect(math("DIVIDE", 1, inputs["Broad Size"], -800, -1080), facets.inputs["Scale"])
+    ridge = math("MULTIPLY", facets.outputs["Distance"], 2, -350, -1180)
+    facet_height = math("MINIMUM", math("ADD", ridge, .30, -120, -1180), 1, 100, -1180)
+    roughness = math("ADD", math("MULTIPLY", procedural, .5, -120, -1430), .5, 100, -1420)
+    quarry = math("MULTIPLY", facet_height, roughness, 330, -1260)
+    is_procedural = math("LESS_THAN", source.outputs[0], 1, 315, 140)
+    is_quarry = math("GREATER_THAN", source.outputs[0], 1, 315, -75)
+    height = switch("FLOAT", is_procedural, image_sample, procedural, 535, 220)
+    height = switch("FLOAT", is_quarry, height, quarry, 750, 220)
+    neutral = switch("FLOAT", is_quarry, inputs["Midlevel"], 0, 535, -70)
+    grid_unit, _ = attribute("masonpy_grid_unit", "FLOAT", 535, -290)
+    strength = switch("FLOAT", inputs["Use Object Units"],
+                      math("MULTIPLY", inputs["Strength"], grid_unit, 745, -290),
+                      inputs["Strength"], 960, -150)
     signed = math(
         "MULTIPLY",
-        math("SUBTRACT", height, inputs["Midlevel"], 760, 180),
-        inputs["Strength"],
-        960,
+        math("SUBTRACT", height, neutral, 960, 180),
+        strength,
+        1170,
         180,
     )
     displacement = switch(
         "FLOAT",
         inputs["Inward Only"],
         signed,
-        math("MINIMUM", signed, 0, 1150, 0),
-        1360,
+        math("MINIMUM", signed, 0, 1380, 0),
+        1590,
         180,
     )
     reference, exists = attribute("masonpy_unit_offset", "FLOAT_VECTOR", 330, -820)
@@ -199,34 +229,79 @@ def build_relief(group):
         820,
         -650,
     )
+    depth, _ = attribute("masonpy_depth_vector", "FLOAT_VECTOR", 1050, -1180)
+    length = node("ShaderNodeVectorMath", "Actual depth", 1250, -1180, operation="LENGTH")
+    connect(depth, length.inputs[0])
+    projected = node("ShaderNodeVectorMath", "Depth projected onto the front normal", 1250, -1430,
+                     operation="DOT_PRODUCT")
+    connect(depth, projected.inputs[0])
+    connect(normal.outputs["Normal"], projected.inputs[1])
+    remaining = math("SUBTRACT", inputs["Minimum Thickness"], 1, 1470, -1450)
+    floor = math("MULTIPLY", math("ABSOLUTE", projected.outputs["Value"], 0, 1470, -1220),
+                 remaining, 1690, -1300)
+    limit = math("MULTIPLY", inputs["Limit Inward Depth"],
+                 math("GREATER_THAN", length.outputs["Value"], 0, 1470, -1010), 1690, -1000)
+    displacement = switch("FLOAT", limit, displacement,
+                          math("MAXIMUM", displacement, floor, 1895, -40), 2110, 180)
+
+    # The rest positions place each stone in its own tile, allowing one shared
+    # proximity query without letting a neighboring stone supply the rim.
+    rest, has_rest = attribute(RIM_POSITION, "FLOAT_VECTOR", -1480, 1050)
+    scale, _ = attribute(RIM_SCALE, "FLOAT", -1040, 1250)
+    rim, _ = attribute(FRONT_RIM, "FLOAT", -1490, 760)
+    separate = node("GeometryNodeSeparateGeometry", "Keep front rim edges", -1270, 780, domain="EDGE")
+    connect(inputs["Geometry"], separate.inputs["Geometry"])
+    connect(rim, separate.inputs["Selection"])
+    rest_rim = node("GeometryNodeSetPosition", "Restore undeformed rim coordinates", -1040, 860)
+    connect(separate.outputs["Selection"], rest_rim.inputs["Geometry"])
+    connect(rest, rest_rim.inputs["Position"])
+    nearest = node("GeometryNodeProximity", "Distance to the same stone's rim", -800, 920,
+                   target_element="EDGES")
+    connect(rest_rim.outputs[0], nearest.inputs["Geometry"])
+    connect(rest, nearest.inputs["Sample Position"])
+    distance = math("MULTIPLY", nearest.outputs["Distance"], scale, -585, 1270)
+    edge_end = math("ADD", inputs["Edge Margin"], inputs["Edge Fade"], -585, 1040)
+    fade = node("ShaderNodeMapRange", "Ease into the relief", -365, 1080,
+                interpolation_type="SMOOTHSTEP")
+    connect(distance, fade.inputs["Value"])
+    connect(inputs["Edge Margin"], fade.inputs["From Min"])
+    connect(edge_end, fade.inputs["From Max"])
+    edge = switch("FLOAT", math("GREATER_THAN", inputs["Edge Fade"], 0, -370, 740),
+                  math("GREATER_THAN", distance, inputs["Edge Margin"], -365, 530),
+                  fade.outputs["Result"], -130, 1010)
+    edge_enabled = math("MULTIPLY", math("MULTIPLY", has_rest, nearest.outputs["Is Valid"], -575, 775),
+                        math("GREATER_THAN", edge_end, 0, -365, 300), -130, 740)
+    edge = switch("FLOAT", edge_enabled, 1, edge, 95, 980)
+    displacement = math("MULTIPLY", displacement, edge, 2350, 180)
     mask, _ = attribute("masonpy_relief_front", "FLOAT", 900, -980)
     front = math(
         "MULTIPLY", exists, math("GREATER_THAN", mask, 0.9999, 1140, -930), 1350, -780
     )
-    store = node(
-        "GeometryNodeStoreNamedAttribute",
-        "Height for materials",
-        1560,
-        490,
-        data_type="FLOAT",
-        domain="POINT",
-    )
-    connect(inputs["Geometry"], store.inputs["Geometry"])
-    connect(front, store.inputs["Selection"])
-    store.inputs["Name"].default_value = "masonpy_relief_height"
-    connect(height, store.inputs["Value"])
-    position = node("GeometryNodeSetPosition", "Move the front only", 1950, 490)
-    connect(store.outputs["Geometry"], position.inputs["Geometry"])
+    result = inputs["Geometry"]
+    for i, (name, value) in enumerate((
+        ("masonpy_relief_height", height),
+        ("masonpy_edge_distance", distance),
+        ("masonpy_relief_mask", edge),
+    )):
+        store = node("GeometryNodeStoreNamedAttribute", name, 1580 + i * 230, 615,
+                     data_type="FLOAT", domain="POINT")
+        connect(result, store.inputs["Geometry"])
+        connect(front, store.inputs["Selection"])
+        store.inputs["Name"].default_value = name
+        connect(value, store.inputs["Value"])
+        result = store.outputs["Geometry"]
+    position = node("GeometryNodeSetPosition", "Move the front only", 2590, 615)
+    connect(result, position.inputs["Geometry"])
     connect(front, position.inputs["Selection"])
-    connect(vector_scale(vector, displacement, 1670, -180), position.inputs["Offset"])
-    output = node("NodeGroupOutput", "", 2200, 490)
+    connect(vector_scale(vector, displacement, 2360, -100), position.inputs["Offset"])
+    output = node("NodeGroupOutput", "", 2820, 615)
     connect(position.outputs["Geometry"], output.inputs["Geometry"])
 
 
 def relief_group():
     """Share the generated node group across masonry objects."""
     for group in bpy.data.node_groups:
-        if group.bl_idname == "GeometryNodeTree" and group.get("masonpy_relief") == 1:
+        if group.bl_idname == "GeometryNodeTree" and group.get("masonpy_relief") == GROUP_VERSION:
             return group
     group = bpy.data.node_groups.new(NAME, "GeometryNodeTree")
     try:
@@ -234,8 +309,18 @@ def relief_group():
     except Exception:
         bpy.data.node_groups.remove(group)
         raise
-    group["masonpy_relief"] = 1
+    group["masonpy_relief"] = GROUP_VERSION
     return group
+
+
+def relief_modifier(obj):
+    return next((m for m in obj.modifiers if m.type == "NODES"
+                 and m.node_group and m.node_group.get("masonpy_relief")), None)
+
+
+def relief_inputs(group):
+    return {item.name: item.identifier for item in group.interface.items_tree
+            if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name != "Geometry"}
 
 
 class MESH_OT_add_masonry_relief(bpy.types.Operator):
@@ -245,27 +330,53 @@ class MESH_OT_add_masonry_relief(bpy.types.Operator):
     bl_label = "Add Relief"
     bl_options = {"REGISTER", "UNDO"}
 
+    quarry_face: bpy.props.BoolProperty(name="Quarry Face", default=False, options={"HIDDEN"})
+
     @classmethod
     def poll(cls, context):
         obj = masonry_object(context)
+        modifier = relief_modifier(obj) if obj is not None else None
         return (
             context.mode == "OBJECT"
             and obj is not None
             and obj.library is None
-            and "masonpy_relief_front" in obj.data.attributes
-            and not any(
-                m.type == "NODES"
-                and m.node_group
-                and m.node_group.get("masonpy_relief")
-                for m in obj.modifiers
-            )
+            and RIM_POSITION in obj.data.attributes
+            and (modifier is None or modifier.node_group.get("masonpy_relief") < GROUP_VERSION)
         )
 
     def execute(self, context):
         obj = masonry_object(context)
         group = relief_group()
+        sockets = relief_inputs(group)
+        modifier = relief_modifier(obj)
+        if modifier is not None:
+            values = {}
+            for name, identifier in relief_inputs(modifier.node_group).items():
+                if hasattr(modifier, "properties"):
+                    values[name] = getattr(modifier.properties.inputs, identifier).value
+                elif identifier in modifier:
+                    values[name] = modifier[identifier]
+            modifier.node_group = group
+            values.update({"Use Object Units": True, "Edge Fade": 0.0, "Limit Inward Depth": False})
+            for name, value in values.items():
+                set_input(modifier, sockets[name], value)
+            obj.update_tag()
+            return {"FINISHED"}
+
         modifier = obj.modifiers.new(NAME, "NODES")
         modifier.node_group = group
+        if self.quarry_face:
+            for name, value in (("Source", "Quarry Faced"), ("Sampling", "Per Stone")):
+                menu = next(node for node in group.nodes
+                            if node.bl_idname == "GeometryNodeMenuSwitch" and node.label == name)
+                token = int(menu.inputs[value].identifier.split("_")[1])
+                set_input(modifier, sockets[name], value, legacy_value=token)
+            for name, value in (
+                ("Strength", .55), ("Broad Size", 3.0),
+                ("Grain Size", .55), ("Grain Amount", .10),
+                ("Edge Margin", .12), ("Edge Fade", .5),
+            ):
+                set_input(modifier, sockets[name], value)
         live_index = next(
             (
                 i
@@ -278,4 +389,5 @@ class MESH_OT_add_masonry_relief(bpy.types.Operator):
         )
         if live_index is not None:
             obj.modifiers.move(len(obj.modifiers) - 1, live_index + 1)
+        obj.update_tag()
         return {"FINISHED"}

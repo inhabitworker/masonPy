@@ -34,7 +34,7 @@ def main():
         "--blender", default="/Applications/Blender.app/Contents/MacOS/Blender"
     )
     parser.add_argument(
-        "--zip", type=Path, default=ROOT / "dist/blender/masonpy_blender-0.4.0.zip"
+        "--zip", type=Path, default=ROOT / "dist/blender/masonpy_blender-0.4.4.zip"
     )
     args = parser.parse_args()
     if not args.zip.is_file():

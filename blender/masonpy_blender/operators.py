@@ -4,6 +4,7 @@ import bpy
 from bpy_extras.object_utils import AddObjectHelper, add_object_align_init
 
 from .build import build_masonry
+from .cage import cage_group, ensure_cage
 from .mesh import apply_result
 from .properties import masonry_object, option_properties, recipe_from
 from .ui import draw_options
@@ -36,6 +37,8 @@ class MESH_OT_add_masonry(bpy.types.Operator, AddObjectHelper):
 
     def draw(self, context):
         draw_options(self.layout, self)
+        if self.output in {"LIVE", "SURFACE"}:
+            self.layout.prop(self, "add_deform_cage")
         self.layout.prop(self, "align")
         self.layout.prop(self, "location")
         self.layout.prop(self, "rotation")
@@ -43,9 +46,12 @@ class MESH_OT_add_masonry(bpy.types.Operator, AddObjectHelper):
     def execute(self, context):
         try:
             result = prepare(self)
+            cage = cage_group() if self.add_deform_cage and self.output != "SOLID" else None
             obj = apply_result(
                 context, self, result, matrix=add_object_align_init(context, self)
             )
+            if cage is not None:
+                ensure_cage(context, obj, cage)
         except (ValueError, TypeError, RuntimeError, OverflowError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -57,7 +63,14 @@ class MESH_OT_add_masonry(bpy.types.Operator, AddObjectHelper):
         return {"FINISHED"}
 
 
-MESH_OT_add_masonry.__annotations__ = option_properties()
+MESH_OT_add_masonry.__annotations__ = {
+    **option_properties(),
+    "add_deform_cage": bpy.props.BoolProperty(
+        name="Add Deform Cage",
+        description="Create a parented box that deforms the masonry before extrusion",
+        default=False,
+    ),
+}
 
 
 class MESH_OT_update_masonry_sampling(bpy.types.Operator):

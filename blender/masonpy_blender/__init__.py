@@ -8,12 +8,20 @@ _needs_reload = "bpy" in locals()
 import bpy
 from bpy.props import PointerProperty
 
-from . import build, properties, sampling, live, relief, mesh, ui, operators
+from masonpy.configuration import DEFAULT_SHAPE_SETTINGS
+
+if "surface_spacing" not in DEFAULT_SHAPE_SETTINGS:
+    raise RuntimeError(
+        "MasonPy loaded an older core. Quit Blender completely and reopen it "
+        "after installing the latest extension ZIP."
+    )
+
+from . import build, properties, sampling, live, cage, coarsen, relief, mesh, ui, operators
 
 if _needs_reload:
     import importlib
 
-    for module in (build, properties, sampling, live, relief, mesh, ui, operators):
+    for module in (build, properties, sampling, live, cage, coarsen, relief, mesh, ui, operators):
         importlib.reload(module)
 
 _CLASSES = (
@@ -21,6 +29,8 @@ _CLASSES = (
     operators.MESH_OT_add_masonry,
     operators.MESH_OT_regenerate_masonry,
     operators.MESH_OT_update_masonry_sampling,
+    cage.MESH_OT_masonry_cage,
+    coarsen.MESH_OT_masonry_front_coarsening,
     relief.MESH_OT_add_masonry_relief,
     ui.VIEW3D_PT_masonry,
 )

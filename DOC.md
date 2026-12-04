@@ -1,10 +1,9 @@
 # How masonPy works
 
-This is a map of the current implementation, not a promise of a general masonry
-solver. Coordinates and sizes are integer grid units. Rendering is a separate
-interpretation of that logical construction.
-See [README.md](README.md) for setup and usage, [ROADMAP.md](ROADMAP.md) for
-unimplemented ideas, and [README_old.md](README_old.md) for historical context.
+Logical coordinates and sizes use an integer grid. Shape and rendering derive
+their geometry from that layout. See the [README](README.md) for setup and
+usage, the [roadmap](ROADMAP.md) for follow-up work, and the
+[old README](README_old.md) for historical context.
 
 ## Boundaries and ownership
 
@@ -191,10 +190,10 @@ geometry and an event's original placement context are intentionally distinct.
 ## Visual geometry is downstream
 
 `geometry/projection.py` maps a logical horizontal distance onto a clockwise XZ
-cross-section; Y is up. Rounded-square vertices are scaled so the actual faceted
-perimeter equals wall width at every rounding/resolution. Stones split at each
-face/perimeter boundary and fold as one mesh/ID, with outward triangle winding.
-Incompatible modulo coverage is rejected, never hidden by clipping.
+cross-section with Y up. The sampled path maps the existing 2D cells onto the
+analytic rounded-square profile. Its sampling density governs the faceting.
+The legacy path uses a faceted section scaled to the wall perimeter and splits
+stones at mapping cuts. Both paths preserve stone IDs and outward winding.
 
 Depth zero emits surfaces. Optional outward depth adds closed individual shells,
 without internal caps at folds or a duplicate closing cap for a full ring.
@@ -328,6 +327,29 @@ Work limits are 256 contour vertices per bevel, 12,000 triangles per chamfer and
 one million stone triangles per active detail build. Budget failure does not
 commit partial geometry. The renderer still uses one mesh plus one outline per
 stone. Density and JSON transfer remain considerations for very large walls.
+
+## Blender adapter
+
+`blender/masonpy_blender/build.py` consumes the same saved recipes and Shape
+results as the workbench. It indexes each stone separately at Blender's float32
+precision, rotates the result into Blender's Z-up space, and keeps source UVs
+and face roles. Repeated adjacent indices caused by a collapsed short edge are
+removed before Blender sees the face. Edge incidence and Blender's mesh
+validator check the resulting topology.
+
+Live objects store mapped sheets. The cage displaces those sheets before
+Live Masonry adds Simple subdivision, caps and side walls. Continuous mode
+interpolates the box's corner displacements. Staggered mode samples displacement
+at each stone's centre and optionally applies axis-wise scale. Cap welding
+matches source point indices so touching stones keep separate rims.
+
+Relief reads the front rim in undeformed coordinates. Stone rim queries share
+one Blender proximity operation with a separate sampling tile per stone.
+Distance is converted back to grid units for masks and materials. The relief
+modifier moves the front, with an optional inward limit derived from the local
+depth vector. Front coarsening uses a planar dissolve delimited by temporary
+seams, then restores the previous UV seams. See the [Blender guide](blender/README.md)
+for the modifier workflow.
 
 ## Workbench composition
 

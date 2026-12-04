@@ -87,7 +87,7 @@ def option_properties():
         "use_shape": BoolProperty(
             name="Apply Shape styling",
             default=True,
-            description="Apply shared distortion, mortar inset and corner softening",
+            description="Apply shared distortion and mortar inset",
         ),
         "unit_scale": FloatProperty(
             name="Grid unit",

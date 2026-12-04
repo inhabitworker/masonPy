@@ -1,6 +1,7 @@
 """Run inside Blender: saved recipes, connected islands, semantic labels and rebuild safety."""
 
 import importlib
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -57,6 +58,220 @@ def attr(obj, name):
 
 
 class MasonryTests(unittest.TestCase):
+    def test_front_coarsening_keeps_shells_rims_uvs_and_nonfront_faces(self):
+        for settings in (dict(mode="flat", joint_width=0), dict(primitive="tube", distortion=.3)):
+            with self.subTest(**settings):
+                obj = add(width=24, height=12, subdivision_level=1, **settings)
+
+                def evaluate():
+                    obj.update_tag()
+                    bpy.context.view_layer.update()
+                    return obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+
+                def detail(evaluated):
+                    mesh = evaluated.data
+                    points = [tuple(v.co) for v in mesh.vertices]
+                    uv = mesh.uv_layers["MasonPy Texture"].data
+                    untouched = Counter()
+                    roles = attr(evaluated, "masonry_face_role")
+                    ids = attr(evaluated, "masonry_stone_id")
+                    for face, role, stone_id in zip(mesh.polygons, roles, ids):
+                        if role != 1:
+                            corners = frozenset((points[v], tuple(uv[i].uv))
+                                                for v, i in zip(face.vertices, face.loop_indices))
+                            untouched[role, stone_id, corners] += 1
+                    rim = Counter(frozenset(points[i] for i in edge.vertices)
+                                  for edge, weight in zip(mesh.edges, attr(evaluated, addon.live.FRONT_RIM))
+                                  if weight > .999)
+                    return roles.count(1), untouched, rim
+
+                before, protected, rim = detail(evaluate())
+                self.assertEqual(bpy.ops.mesh.masonry_front_coarsening(), {"FINISHED"})
+                coarsened = evaluate()
+                after, other_faces, retained_rim = detail(coarsened)
+                self.assertLess(after, before)
+                self.assertEqual(other_faces, protected)
+                self.assertEqual(retained_rim, rim)
+                self.assert_islands(coarsened, closed=True)
+                self.assertNotIn(addon.coarsen.SAVED_SEAMS, coarsened.data.attributes)
+                self.assertEqual(bpy.ops.mesh.masonry_front_coarsening(remove=True), {"FINISHED"})
+                self.assertEqual(detail(evaluate()), (before, protected, rim))
+
+    def test_quarry_face_has_per_stone_edge_distance_and_bounded_relief(self):
+        obj = add(width=24, height=12, mode="flat", joint_width=0,
+                  subdivision_level=1, unit_scale=.00031)
+
+        def evaluate():
+            obj.update_tag()
+            bpy.context.view_layer.update()
+            return obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+
+        baseline = evaluate()
+        original = [v.co.copy() for v in baseline.data.vertices]
+        fronts = attr(baseline, "masonpy_relief_front")
+        ids = attr(baseline, "masonpy_point_stone_id")
+        self.assertEqual(bpy.ops.mesh.add_masonry_relief(quarry_face=True), {"FINISHED"})
+        relief = addon.relief.relief_modifier(obj)
+        sockets = addon.relief.relief_inputs(relief.node_group)
+        styled = evaluate()
+        distance = attr(styled, "masonpy_edge_distance")
+        mask = attr(styled, "masonpy_relief_mask")
+        rest = [point / obj.masonry.unit_scale for point in original]
+        rects = {}
+        for i, front in enumerate(fronts):
+            if front > .999:
+                rects.setdefault(ids[i], []).append(rest[i])
+        bounds = {key: (min(p.x for p in points), max(p.x for p in points),
+                        min(p.z for p in points), max(p.z for p in points))
+                  for key, points in rects.items()}
+        moved = 0
+        for i, vertex in enumerate(styled.data.vertices):
+            delta = vertex.co - original[i]
+            if fronts[i] < .999:
+                self.assertLess(delta.length, 1e-9)
+                continue
+            x, _, z = rest[i]
+            x0, x1, z0, z1 = bounds[ids[i]]
+            self.assertAlmostEqual(distance[i], min(x - x0, x1 - x, z - z0, z1 - z), places=4)
+            if distance[i] <= .12:
+                self.assertAlmostEqual(mask[i], 0, places=5)
+                self.assertLess(delta.length, 1e-9)
+            moved += delta.length > 1e-7
+            self.assertGreaterEqual(-delta.y, -1e-9)
+        self.assertGreater(moved, 0)
+        self.assert_islands(styled, closed=True)
+
+        for name, value in (("Strength", 100.0), ("Midlevel", 1.0), ("Edge Fade", 0.0),
+                            ("Edge Margin", 0.0)):
+            addon.live.set_input(relief, sockets[name], value)
+        addon.live.set_input(relief, sockets["Source"], "Procedural", legacy_value=0)
+        inward = evaluate()
+        depth = .25 * obj.masonry.unit_scale
+        front_depths = [-vertex.co.y for i, vertex in enumerate(inward.data.vertices)
+                        if fronts[i] > .999]
+        self.assertAlmostEqual(min(front_depths), .25 * depth, delta=1e-9)
+        self.assertTrue(all(d >= .25 * depth - 1e-9 for d in front_depths))
+
+    def test_front_coarsening_runs_after_relief_on_a_default_size_wall(self):
+        obj = add(width=104, height=60, mode="flat", subdivision_level=1)
+        self.assertEqual(bpy.ops.mesh.masonry_front_coarsening(), {"FINISHED"})
+        self.assertEqual(bpy.ops.mesh.add_masonry_relief(quarry_face=True), {"FINISHED"})
+        self.assertEqual(obj.modifiers[1], addon.relief.relief_modifier(obj))
+        obj.update_tag()
+        bpy.context.view_layer.update()
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertGreater(max(attr(evaluated, "masonpy_edge_distance")), .5)
+        self.assertEqual(len(set(attr(evaluated, "masonry_stone_id"))), obj["masonry_stone_count"])
+
+    def test_box_cage_staggers_and_optionally_scales_without_rebinding(self):
+        obj = add(width=24, height=12, mode="flat", output="SURFACE", add_deform_cage=True)
+        box = addon.cage.owned_cage(obj)
+        self.assertEqual(box.parent, obj)
+        self.assertTrue(box.hide_render)
+        self.assertEqual(len(box.data.vertices), 8)
+        modifier = obj.modifiers[0]
+        sockets = {s.name: s.identifier for s in modifier.node_group.interface.items_tree
+                   if s.item_type == "SOCKET" and s.in_out == "INPUT"}
+
+        def evaluate():
+            bpy.context.view_layer.update()
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return [vertex.co.copy() for vertex in evaluated.data.vertices]
+
+        def set_control(name, value):
+            addon.live.set_input(modifier, sockets[name], value)
+            obj.update_tag()
+
+        rest = [vertex.co.copy() for vertex in obj.data.vertices]
+        self.assertEqual(evaluate(), rest)
+        low, high = [box.data.vertices[i].co.copy() for i in (0, 7)]
+        middle = (low.x + high.x) / 2
+        for vertex in list(box.data.vertices)[4:]:
+            vertex.co.x = middle + (vertex.co.x - middle) / 2
+            vertex.co.y += .2
+        box.data.update()
+        smooth = evaluate()
+        deltas = [deformed - original for deformed, original in zip(smooth, rest)]
+        self.assertGreater(max(delta.length for delta in deltas), .2)
+        groups = [group.index for group in obj.vertex_groups if group.name.startswith("Stone ")]
+        members = {index: [] for index in groups}
+        for vertex in obj.data.vertices:
+            for group in vertex.groups:
+                if group.group in members:
+                    members[group.group].append(vertex.index)
+        self.assertTrue(any((deltas[i] - deltas[indices[0]]).length > .01
+                            for indices in members.values() for i in indices))
+
+        set_control("Stagger Stones", True)
+        scaled = evaluate()  # Scaling is on when staggered mode is first selected.
+        set_control("Scale Stones", False)
+        shifted = evaluate()
+        for indices in members.values():
+            center_z = sum(rest[i].z for i in indices) / len(indices)
+            height_fraction = (center_z - low.z) / (high.z - low.z)
+            shift = shifted[indices[0]] - rest[indices[0]]
+            self.assertAlmostEqual(shift.y, .2 * height_fraction, places=5)
+            for i in indices:
+                self.assertLess((shifted[i] - rest[i] - shift).length, 1e-6)
+            span = lambda points: max(points[i].x for i in indices) - min(points[i].x for i in indices)
+            self.assertAlmostEqual(span(scaled), span(rest) * (1 - height_fraction / 2), places=5)
+
+        obj.location = (5, 7, -2)
+        obj.rotation_euler.z = .7
+        obj.scale = (2, 3, 4)
+        for original, transformed in zip(shifted, evaluate()):
+            self.assertLess((original - transformed).length, 2e-6)
+        self.assertEqual(bpy.ops.mesh.masonry_cage(), {"FINISHED"})
+        self.assertEqual(bpy.context.object, box)
+        self.assertEqual(len(obj.modifiers), 1)
+        obj.masonry.output = "LIVE"
+        self.assertEqual(bpy.ops.mesh.regenerate_masonry(), {"FINISHED"})
+        self.assertEqual(addon.cage.owned_cage(obj), box)
+        self.assertEqual(obj.modifiers[0], modifier)
+        self.assertTrue(obj.modifiers[1].node_group.get("masonpy_live"))
+        live = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertIn(addon.build.FACE_ROLES["side"], attr(live, "masonry_face_role"))
+        self.assertGreater(len(evaluate()), len(shifted))
+
+    def test_box_cage_can_be_added_before_existing_surface_depth(self):
+        obj = add(width=24, height=12, mode="flat", output="SURFACE")
+        depth = obj.modifiers.new("Surface depth", "SOLIDIFY")
+        self.assertEqual(bpy.ops.mesh.masonry_cage(), {"FINISHED"})
+        self.assertEqual(bpy.context.object.parent, obj)
+        self.assertEqual(obj.modifiers[0], addon.cage.cage_modifier(obj))
+        self.assertEqual(obj.modifiers[1], depth)
+
+    def test_blender_precision_collapse_preserves_the_sampled_face_and_labels(self):
+        indexed = addon.build.IndexedMesh()
+        indexed.append({
+            "vertices": [(100, 0, 0), (100.000001, 0, 0), (101, 0, 0), (101, 1, 0), (100, 1, 0)],
+            "triangles": [(0, 1, 2, 3, 4)],
+            "face_roles": ["front"],
+        }, 7, 1, closed=False, sneck=True)
+        indexed.source_uvs = [(0, 0)] * len(indexed.vertices)
+        mesh = addon.mesh.make_mesh("Float32 sampling regression", indexed)
+        try:
+            self.assertEqual(len(mesh.polygons), 1)
+            self.assertEqual(len(mesh.polygons[0].vertices), 4)
+            self.assertEqual(mesh.attributes["masonry_stone_id"].data[0].value, 7)
+            self.assertTrue(mesh.attributes["masonry_is_sneck"].data[0].value)
+        finally:
+            bpy.data.meshes.remove(mesh)
+
+    def test_sampled_ashlar_column_at_low_distortion(self):
+        settings = dict(generator="ashlar", width=500, height=20, mode="projected",
+                        roundness=0, joint_width=.2, surface_spacing=1, unit_scale=.00031,
+                        gen_allow_snecks=True, gen_snecking_factor=.2,
+                        gen_min_stone_width=3, gen_max_stone_width=12,
+                        gen_min_stone_height=2, gen_max_stone_height=5)
+        for distortion in (0, .01, .1):
+            with self.subTest(distortion=distortion):
+                obj = add(distortion=distortion, **settings)
+                self.assertEqual(len(obj.data.polygons), 10_000)
+                self.assertEqual(len(set(attr(obj, "masonry_stone_id"))), obj["masonry_stone_count"])
+                self.assertTrue(all(len(set(face.vertices)) == len(face.vertices)
+                                    for face in obj.data.polygons))
+
     def test_relief_samples_subdivided_fronts_and_keeps_backing_fixed(self):
         obj = add(width=24, height=12, subdivision_level=1, primitive="tube")
 
@@ -135,18 +350,93 @@ class MasonryTests(unittest.TestCase):
         def evaluated():
             obj.update_tag()
             return obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        before = len(evaluated().data.polygons)
+        before = Counter(attr(evaluated(), "masonry_face_role"))
         addon.live.set_input(modifier, identifier, 1)
         refined = evaluated()
-        self.assertEqual(len(refined.data.polygons), before*4)
-        self.assertEqual(set(attr(refined, "masonry_face_role")), {1, 2, 3})
+        self.assertEqual(Counter(attr(refined, "masonry_face_role")),
+                         {1: before[1] * 4, 2: before[2] * 4, 3: before[3] * 2})
         self.assert_islands(refined, closed=True)
         # Default level must leave a true view of the early mesh.
         self.assertEqual(obj.masonry.subdivision_level, 0)
-        obj = add(width=24, height=12, distortion=.5, corner_softening=.5)
+        obj = add(width=24, height=12, distortion=.5)
         modifier = obj.modifiers[0]
         addon.live.set_input(modifier, identifier, 1)
         self.assert_islands(evaluated(), closed=True)
+
+    def test_live_base_is_a_sheet_and_native_bevels_keep_closed_stones(self):
+        for settings in (
+            dict(mode="flat", joint_width=0, subdivision_level=0),
+            dict(primitive="tube", distortion=.5, subdivision_level=1),
+        ):
+            with self.subTest(**settings):
+                obj = add(width=24, height=12, corner_softening=.7, **settings)
+                live = obj.modifiers[0]
+                corners = obj.vertex_groups["Corners"].index
+                self.assertEqual(sum(any(g.group == corners for g in v.groups)
+                                     for v in obj.data.vertices), obj["masonry_stone_count"] * 4)
+                self.assertEqual(json.loads(obj["masonry_diagnostics"])["shape"]["softened_stones"], 0)
+                if settings.get("mode") == "flat":
+                    self.assertEqual(set(attr(obj, "masonry_face_role")), {1})
+                    self.assertEqual({v.co.y for v in obj.data.vertices}, {0})
+                    self.assertTrue(all(face.area > 0 for face in obj.data.polygons))
+                    self.assert_islands(obj, closed=False)
+
+                def evaluate():
+                    obj.update_tag()
+                    return obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+
+                depth = next(s.identifier for s in live.node_group.interface.items_tree
+                             if s.name == "Stone Depth")
+                addon.live.set_input(live, depth, 0.0)
+                sheet = evaluate()
+                expected_roles = {1, 5} if settings.get("primitive") else {1}
+                self.assertEqual(set(attr(sheet, "masonry_face_role")), expected_roles)
+                addon.live.set_input(live, depth, .25)
+                baseline = Counter(attr(evaluate(), "masonry_face_role"))
+
+                corner = obj.modifiers.new("Corner bevel", "BEVEL")
+                corner.affect = "VERTICES"
+                corner.limit_method = "VGROUP"
+                corner.vertex_group = "Corners"
+                corner.width = .012
+                corner.segments = 3
+                obj.modifiers.move(1, 0)
+                softened = evaluate()
+                self.assert_islands(softened, closed=True)
+                roles = attr(softened, "masonry_face_role")
+                self.assertGreater(roles.count(3), baseline[3])
+                edge_roles = {}
+                for polygon, role in zip(softened.data.polygons, roles):
+                    for edge in polygon.edge_keys:
+                        edge_roles.setdefault(edge, set()).add(role)
+                weights = attr(softened, addon.live.FRONT_RIM)
+                self.assertEqual({edge.key for edge in softened.data.edges if weights[edge.index]},
+                                 {edge for edge, roles in edge_roles.items() if roles == {1, 3}})
+                self.assertTrue(all(face.area > 0 for face in softened.data.polygons))
+                self.assertEqual(roles.count(5), baseline[5])
+
+                front = obj.modifiers.new("Front edge bevel", "BEVEL")
+                front.limit_method = "WEIGHT"
+                front.edge_weight = addon.live.FRONT_RIM
+                front.width = .007
+                front.segments = 3
+                count_before = len(softened.data.polygons)
+                rounded = evaluate()
+                self.assertGreater(len(rounded.data.polygons), count_before)
+                self.assert_islands(rounded, closed=True)
+                self.assertTrue(all(face.area > 0 for face in rounded.data.polygons))
+
+    def test_distorted_ashlar_does_not_need_a_weld_for_sampling_slivers(self):
+        obj = add(width=104, height=60, generator="ashlar", roundness=.05,
+                  unit_scale=.0005, distortion=1)
+        for edge in obj.data.edges:
+            a, b = (obj.data.vertices[i].co for i in edge.vertices)
+            self.assertGreater((a - b).length, .00001)
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assert_islands(evaluated, closed=True)
+        self.assertTrue(all(len(face.vertices) == 4 for face, role in zip(
+            evaluated.data.polygons, attr(evaluated, "masonry_face_role")
+        ) if role == 3))
 
     def test_appearance_updates_retain_layout_without_generation(self):
         from unittest.mock import patch
@@ -520,7 +810,7 @@ class MasonryTests(unittest.TestCase):
                   texture_seed=37, texture_rotation=True, texture_size=9)
         name, before = obj.name, signature(obj)
         before_uvs = self.uv_values(obj)
-        obj.masonry.corner_softening = 0.7  # Unapplied drafts persist independently.
+        obj.masonry.distortion = 0.7  # Unapplied drafts persist independently.
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "persistence.blend")
             bpy.ops.wm.save_as_mainfile(filepath=path)
@@ -528,7 +818,7 @@ class MasonryTests(unittest.TestCase):
             obj = bpy.data.objects[name]
             bpy.context.view_layer.objects.active = obj
             self.assertTrue(obj.masonry.is_masonry)
-            self.assertAlmostEqual(obj.masonry.corner_softening, 0.7)
+            self.assertAlmostEqual(obj.masonry.distortion, 0.7)
             self.assertEqual(signature(obj), before)
             self.assertEqual(obj.masonry.texture_seed, 37)
             self.assertTrue(obj.masonry.texture_rotation)
